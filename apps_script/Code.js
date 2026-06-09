@@ -953,7 +953,28 @@ const WB_INDEX_COLUMNS = [
   'subject_name',
   'barcodes_json',
   'chrt_ids_json',
+  'length_cm',
+  'width_cm',
+  'height_cm',
+  'weight_kg',
+  'dimensions_json',
   'updated_at'
+];
+
+const WB_CATALOG_INDEX_WORKER_FUNCTION = 'wbCatalogIndexWorker';
+const WB_CATALOG_INDEX_LEGACY_WORKER_FUNCTION = 'wbCatalogIndexWorker_';
+const WB_CATALOG_INDEX_TRIGGER_DELAY_MS = 60 * 1000;
+const WB_CATALOG_INDEX_STATUS_PROPS = [
+  'CATALOG_WB_INDEX_STATUS',
+  'CATALOG_WB_INDEX_STARTED_AT',
+  'CATALOG_WB_INDEX_UPDATED_AT',
+  'CATALOG_WB_INDEX_DONE_AT',
+  'CATALOG_WB_INDEX_LAST_ERROR',
+  'CATALOG_WB_INDEX_TOTAL',
+  'CATALOG_WB_INDEX_FOUND',
+  'CATALOG_WB_INDEX_REMAINING',
+  'CATALOG_WB_INDEX_SCANNED_CARDS',
+  'CATALOG_WB_INDEX_PAGES'
 ];
 
 const REPORT_COLUMNS = [
@@ -978,7 +999,11 @@ const REPORT_COLUMNS = [
   'Закупка Сима, ₽',
   'Логистика WB, ₽',
   'ФФ, ₽',
-  'Обновлено'
+  'Обновлено',
+  'Длина WB, см',
+  'Ширина WB, см',
+  'Высота WB, см',
+  'Вес WB, кг'
 ];
 
 const SIMA_PURCHASE_ORDER_FILE_STATE_COLUMNS = [
@@ -1053,7 +1078,7 @@ const SCHEDULER_STAGE_CODE_DEFAULTS = {
   SIMA_CHAIN_MAX_REQUESTS_PER_RUN: 5,
   // Patch77: тяжёлые фоновые синки не должны держать master-lock слишком часто.
   // Даже если в Script Properties стоит меньший интервал, scheduler применяет эти минимумы.
-  HEAVY_REPORT_MIN_INTERVAL_MS: 60 * 60 * 1000,
+  HEAVY_REPORT_MIN_INTERVAL_MS: 6 * 60 * 60 * 1000,
   HEAVY_PURCHASE_PRICES_MIN_INTERVAL_MS: 6 * 60 * 60 * 1000
 };
 
@@ -2628,9 +2653,7 @@ function masterScheduler() {
       heavyStageResult = 'SKIPPED_PRIORITY_STAGE_RAN';
       catalogIndexStageResult = 'SKIPPED_PRIORITY_STAGE_RAN';
     } else if (shouldContinueCatalogWbIndex_()) {
-      catalogIndexStageResult = 'DONE';
-      jobWbIndexCatalogItemsCore_();
-      return;
+      catalogIndexStageResult = 'SKIPPED_MENU_WORKER_OWNS_WB_CATALOG_INDEX';
     } else if (isIntervalDue_('PURCHASE_PRICES', heavyPurchasePriceSyncMs, now)) {
       heavyStageResult = 'PURCHASE_PRICES_DONE';
       jobPurchasePricesCore_();
@@ -2681,10 +2704,7 @@ function jobWbIndexCatalogItems() {
 }
 
 function resetCatalogWbIndex() {
-  writeSheet_(APP.SHEETS.WB_INDEX, [WB_INDEX_COLUMNS]);
-  const props = PropertiesService.getScriptProperties();
-  props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
-  props.deleteProperty('CATALOG_WB_INDEX_DONE_AT');
+  resetWbCatalogIndexProgress_();
   logInfo_('CATALOG_WB_INDEX_RESET_V273', {
     source: 'Каталог only',
     scanMethod: 'WB Content pages x 100 cards, filter by Каталог item_sid'
@@ -2692,11 +2712,232 @@ function resetCatalogWbIndex() {
 }
 
 function markCatalogWbIndexFinished() {
+  const doneAt = new Date().toISOString();
+  const counts = getWbCatalogIndexCounts_();
   const props = PropertiesService.getScriptProperties();
   props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
-  props.setProperty('CATALOG_WB_INDEX_DONE_AT', new Date().toISOString());
+  props.setProperty('CATALOG_WB_INDEX_DONE_AT', doneAt);
+  writeWbCatalogIndexStatus_(Object.assign({}, counts, {
+    status: 'DONE',
+    doneAt: doneAt,
+    updatedAt: doneAt,
+    remaining: 0,
+    lastError: ''
+  }));
+  removeWbCatalogIndexWorkerTriggers_();
   logInfo_('CATALOG_WB_INDEX_MARKED_FINISHED_V273', {
     reason: 'manual confirmation that remaining catalog items are absent in WB Content'
+  });
+}
+
+function startWbCatalogIndexRun_() {
+  withLock_('wb_catalog_index_start', function() {
+    const now = new Date().toISOString();
+    const status = readWbCatalogIndexStatus_();
+    if (status.status === 'DONE') return;
+
+    writeWbCatalogIndexStatus_(Object.assign({}, getWbCatalogIndexCounts_(), {
+      status: 'RUNNING',
+      startedAt: status.startedAt || now,
+      updatedAt: now,
+      lastError: ''
+    }));
+    scheduleWbCatalogIndexWorker_(WB_CATALOG_INDEX_TRIGGER_DELAY_MS);
+  });
+}
+
+function wbCatalogIndexWorker() {
+  return wbCatalogIndexWorker_();
+}
+
+function wbCatalogIndexWorker_() {
+  withLock_('wb_catalog_index_worker', function() {
+    const initialStatus = readWbCatalogIndexStatus_();
+    if (initialStatus.status === 'DONE' || initialStatus.status === 'ERROR') {
+      removeWbCatalogIndexWorkerTriggers_();
+      return;
+    }
+
+    try {
+      const result = jobWbIndexCatalogItemsCore_();
+      const status = readWbCatalogIndexStatus_();
+      if ((result && result.finished) || status.status === 'DONE' || status.status === 'ERROR') removeWbCatalogIndexWorkerTriggers_();
+      else ensureWbCatalogIndexWorkerTrigger_();
+    } catch (e) {
+      writeWbCatalogIndexStatus_({
+        status: 'ERROR',
+        updatedAt: new Date().toISOString(),
+        lastError: String(e && e.message ? e.message : e)
+      });
+      removeWbCatalogIndexWorkerTriggers_();
+      throw e;
+    }
+  });
+}
+
+function scheduleWbCatalogIndexWorker_(delayMs) {
+  removeWbCatalogIndexWorkerTriggers_();
+  ScriptApp.newTrigger(WB_CATALOG_INDEX_WORKER_FUNCTION)
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+  logInfo_('WB_CATALOG_INDEX_WORKER_TRIGGER_SCHEDULED', {
+    workerFunction: WB_CATALOG_INDEX_WORKER_FUNCTION,
+    intervalMinutes: 1,
+    mode: 'RECURRING_UNTIL_DONE'
+  });
+}
+
+function ensureWbCatalogIndexWorkerTrigger_() {
+  if (!hasWbCatalogIndexWorkerTrigger_()) {
+    scheduleWbCatalogIndexWorker_(WB_CATALOG_INDEX_TRIGGER_DELAY_MS);
+  }
+}
+
+function hasWbCatalogIndexWorkerTrigger_() {
+  return ScriptApp.getProjectTriggers().some(function(trigger) {
+    return trigger.getHandlerFunction() === WB_CATALOG_INDEX_WORKER_FUNCTION;
+  });
+}
+
+function removeWbCatalogIndexWorkerTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    const handler = trigger.getHandlerFunction();
+    if (handler === WB_CATALOG_INDEX_WORKER_FUNCTION || handler === WB_CATALOG_INDEX_LEGACY_WORKER_FUNCTION) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+}
+
+function readWbCatalogIndexStatus_() {
+  const p = PropertiesService.getScriptProperties();
+  const doneAt = p.getProperty('CATALOG_WB_INDEX_DONE_AT') || '';
+  const status = p.getProperty('CATALOG_WB_INDEX_STATUS') || (doneAt ? 'DONE' : '');
+  return {
+    status: status,
+    startedAt: p.getProperty('CATALOG_WB_INDEX_STARTED_AT') || '',
+    updatedAt: p.getProperty('CATALOG_WB_INDEX_UPDATED_AT') || '',
+    doneAt: doneAt,
+    lastError: p.getProperty('CATALOG_WB_INDEX_LAST_ERROR') || '',
+    total: Number(p.getProperty('CATALOG_WB_INDEX_TOTAL') || '0'),
+    found: Number(p.getProperty('CATALOG_WB_INDEX_FOUND') || '0'),
+    remaining: Number(p.getProperty('CATALOG_WB_INDEX_REMAINING') || '0'),
+    scannedCards: Number(p.getProperty('CATALOG_WB_INDEX_SCANNED_CARDS') || '0'),
+    pages: Number(p.getProperty('CATALOG_WB_INDEX_PAGES') || '0'),
+    hasCursor: !!p.getProperty('CATALOG_WB_SCAN_CURSOR_JSON')
+  };
+}
+
+function writeWbCatalogIndexStatus_(patch) {
+  const p = PropertiesService.getScriptProperties();
+  const data = {};
+  if (patch.status !== undefined) data.CATALOG_WB_INDEX_STATUS = String(patch.status || '');
+  if (patch.startedAt !== undefined) data.CATALOG_WB_INDEX_STARTED_AT = String(patch.startedAt || '');
+  if (patch.updatedAt !== undefined) data.CATALOG_WB_INDEX_UPDATED_AT = String(patch.updatedAt || '');
+  if (patch.doneAt !== undefined) data.CATALOG_WB_INDEX_DONE_AT = String(patch.doneAt || '');
+  if (patch.lastError !== undefined) data.CATALOG_WB_INDEX_LAST_ERROR = String(patch.lastError || '');
+  if (patch.total !== undefined) data.CATALOG_WB_INDEX_TOTAL = String(Number(patch.total || 0));
+  if (patch.found !== undefined) data.CATALOG_WB_INDEX_FOUND = String(Number(patch.found || 0));
+  if (patch.remaining !== undefined) data.CATALOG_WB_INDEX_REMAINING = String(Number(patch.remaining || 0));
+  if (patch.scannedCards !== undefined) data.CATALOG_WB_INDEX_SCANNED_CARDS = String(Number(patch.scannedCards || 0));
+  if (patch.pages !== undefined) data.CATALOG_WB_INDEX_PAGES = String(Number(patch.pages || 0));
+  if (Object.keys(data).length) p.setProperties(data, false);
+}
+
+function resetWbCatalogIndexProgress_() {
+  const p = PropertiesService.getScriptProperties();
+  WB_CATALOG_INDEX_STATUS_PROPS.concat(['CATALOG_WB_SCAN_CURSOR_JSON']).forEach(function(key) {
+    p.deleteProperty(key);
+  });
+  writeSheet_(APP.SHEETS.WB_INDEX, [WB_INDEX_COLUMNS]);
+  removeWbCatalogIndexWorkerTriggers_();
+}
+
+function buildWbCatalogIndexStatusMessage_(status) {
+  if (!status.status && !status.hasCursor && !status.total && !status.found) {
+    return 'Сверка ВБ ещё не запускалась.';
+  }
+  if (status.status === 'DONE') {
+    return 'Весь каталог сверен.\nНайдено: ' + status.found + ' из ' + status.total + '.\nЗавершено: ' + (status.doneAt || 'не указано') + '.';
+  }
+  if (status.status === 'ERROR') {
+    return 'Сверка ВБ остановилась с ошибкой.\nОшибка: ' + (status.lastError || 'не указана') + '.\nНайдено: ' + status.found + ' из ' + status.total + '.';
+  }
+  return 'Сверка уже выполняется.\nНайдено: ' + status.found + ' из ' + status.total +
+    '.\nОсталось: ' + status.remaining +
+    '.\nПросканировано карточек WB: ' + status.scannedCards +
+    '.\nСтраниц WB: ' + status.pages +
+    '.\nПоследнее обновление: ' + (status.updatedAt || 'не указано') + '.';
+}
+
+function isWbCatalogIndexStatusStale_(status) {
+  const updatedAt = Date.parse(status && status.updatedAt ? status.updatedAt : '');
+  if (!Number.isFinite(updatedAt)) return true;
+  return Date.now() - updatedAt > 10 * 60 * 1000;
+}
+
+function getWbCatalogIndexCounts_() {
+  const catalogItems = loadCatalogItemsSafe_();
+  const targetSet = new Set(catalogItems.map(function(x) { return String(x.itemSid); }));
+  const index = loadWbIndex_();
+  const found = Object.keys(index.byVendor).filter(function(code) { return targetSet.has(String(code)); }).length;
+  return {
+    total: targetSet.size,
+    found: found,
+    remaining: Math.max(0, targetSet.size - found)
+  };
+}
+
+function refreshWbCatalogIndexStatusFromSheets_() {
+  const props = PropertiesService.getScriptProperties();
+  const status = readWbCatalogIndexStatus_();
+  const counts = getWbCatalogIndexCounts_();
+  const now = new Date().toISOString();
+  const isComplete = counts.total > 0 && counts.remaining === 0;
+
+  if (isComplete) {
+    writeWbCatalogIndexStatus_(Object.assign({}, counts, {
+      status: 'DONE',
+      updatedAt: now,
+      doneAt: status.doneAt || now,
+      lastError: ''
+    }));
+    props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
+    return readWbCatalogIndexStatus_();
+  }
+
+  if (status.status === 'DONE') {
+    props.deleteProperty('CATALOG_WB_INDEX_DONE_AT');
+    writeWbCatalogIndexStatus_(Object.assign({}, counts, {
+      status: status.hasCursor ? 'RUNNING' : '',
+      updatedAt: now,
+      doneAt: '',
+      lastError: ''
+    }));
+    return readWbCatalogIndexStatus_();
+  }
+
+  writeWbCatalogIndexStatus_(Object.assign({}, counts, {
+    updatedAt: now
+  }));
+  return readWbCatalogIndexStatus_();
+}
+
+function saveWbCatalogIndexScanProgress_(props, payload) {
+  const finished = payload.finished === true;
+  const now = new Date().toISOString();
+  if (finished) props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
+  else props.setProperty('CATALOG_WB_SCAN_CURSOR_JSON', JSON.stringify(payload.cursor || {}));
+  writeWbCatalogIndexStatus_({
+    status: finished ? 'DONE' : 'RUNNING',
+    updatedAt: now,
+    doneAt: finished ? now : '',
+    total: payload.total,
+    found: payload.found,
+    remaining: Math.max(0, Number(payload.total || 0) - Number(payload.found || 0)),
+    pages: payload.pages,
+    scannedCards: payload.scannedCards,
+    lastError: ''
   });
 }
 
@@ -3047,6 +3288,14 @@ function jobWbIndexCatalogItemsCore_() {
   });
 
   if (!targetSet.size) {
+    writeWbCatalogIndexStatus_({
+      status: 'ERROR',
+      updatedAt: new Date().toISOString(),
+      lastError: 'Каталог пуст',
+      total: 0,
+      found: 0,
+      remaining: 0
+    });
     logError_('WB_INDEX_EMPTY_CATALOG_V273', new Error('Каталог пуст'), {});
     return;
   }
@@ -3066,7 +3315,17 @@ function jobWbIndexCatalogItemsCore_() {
   let scannedCards = 0;
   let matchedThisRun = 0;
   let finishedByEndOfWb = false;
-  const matchedCards = [];
+  const previousStatus = readWbCatalogIndexStatus_();
+  const cumulativeBasePages = Number(previousStatus.pages || 0);
+  const cumulativeBaseScannedCards = Number(previousStatus.scannedCards || 0);
+  saveWbCatalogIndexScanProgress_(props, {
+    cursor: cursor,
+    total: targetSet.size,
+    found: foundSet.size,
+    pages: cumulativeBasePages,
+    scannedCards: cumulativeBaseScannedCards,
+    finished: false
+  });
 
   while (pages < pagesPerRun && Date.now() - started < maxRunMs && foundSet.size < targetSet.size) {
     const body = {
@@ -3079,11 +3338,17 @@ function jobWbIndexCatalogItemsCore_() {
     const requestStarted = Date.now();
     const res = requestJson_('POST', APP.URLS.WB_CONTENT + '/content/v2/get/cards/list', body, { Authorization: cfg.wbApiToken });
     if (!res.ok) {
+      writeWbCatalogIndexStatus_({
+        status: 'ERROR',
+        updatedAt: new Date().toISOString(),
+        lastError: 'HTTP ' + res.status
+      });
       logError_('WB_INDEX_CATALOG_SCAN_FAILED_V273', new Error('HTTP ' + res.status), { cursor: cursor, data: res.data });
       break;
     }
 
     const cards = Array.isArray(res.data && res.data.cards) ? res.data.cards : [];
+    const pageMatchedCards = [];
     pages++;
     scannedCards += cards.length;
 
@@ -3091,23 +3356,38 @@ function jobWbIndexCatalogItemsCore_() {
       const vendorCode = String(card.vendorCode || card.article || '').trim();
       if (!vendorCode || !targetSet.has(vendorCode) || foundSet.has(vendorCode)) return;
       foundSet.add(vendorCode);
-      matchedCards.push(card);
+      pageMatchedCards.push(card);
       matchedThisRun++;
     });
+    if (pageMatchedCards.length) upsertWbCards_(pageMatchedCards);
 
     const nextCursor = res.data && res.data.cursor ? res.data.cursor : {};
     if (!cards.length || cards.length < 100 || !nextCursor.updatedAt) {
       finishedByEndOfWb = true;
       cursor = {};
+      saveWbCatalogIndexScanProgress_(props, {
+        cursor: cursor,
+        total: targetSet.size,
+        found: foundSet.size,
+        pages: cumulativeBasePages + pages,
+        scannedCards: cumulativeBaseScannedCards + scannedCards,
+        finished: true
+      });
       break;
     }
     cursor = nextCursor;
+    saveWbCatalogIndexScanProgress_(props, {
+      cursor: cursor,
+      total: targetSet.size,
+      found: foundSet.size,
+      pages: cumulativeBasePages + pages,
+      scannedCards: cumulativeBaseScannedCards + scannedCards,
+      finished: foundSet.size >= targetSet.size
+    });
 
     const pause = Math.max(0, sleepMs - (Date.now() - requestStarted));
     if (pause > 0) Utilities.sleep(pause);
   }
-
-  if (matchedCards.length) upsertWbCards_(matchedCards);
 
   const finished = finishedByEndOfWb || foundSet.size >= targetSet.size;
   if (finished) {
@@ -3189,6 +3469,9 @@ function jobReportCore_() {
   const rows = reportItems.map(function(x) {
     return buildReportRow_(x.item, x.card, fbsByChrtId, fboBySid, pricesByNm);
   });
+  const dimensionsRows = rows.filter(function(row) {
+    return row.slice(22, 26).some(function(value) { return value !== '' && value !== null && value !== undefined; });
+  }).length;
 
   // Patch №33 / CRITICAL UX CONTRACT:
   // Порядок «Отчёт WB» должен быть стабильным и не должен пропадать при будущих merge-патчах:
@@ -3224,8 +3507,10 @@ function jobReportCore_() {
     foundInWbContent: found.length,
     missingInWbContentMovedDown: missing.length,
     sortOrder: 'FBS_POSITIVE_TOP_THEN_FBO_POSITIVE_THEN_ZERO_THEN_MISSING',
-    overwrittenColumns: 'A:H,R:S,V',
+    overwrittenColumns: 'A:H,R:S,V,W:Z',
     preservedFormulaColumns: 'I:Q,T:U',
+    dimensionsRows: dimensionsRows,
+    dimensionsSource: 'WB_CONTENT_INDEX',
     priceControlAfterReport: PropertiesService.getScriptProperties().getProperty('WB_PRICE_UPLOAD_AFTER_REPORT') !== 'false',
     guarantee: 'missing rows: A empty, C status, D/G/H empty, E/F zero, R category, S purchase, V updated'
   });
@@ -3606,7 +3891,8 @@ function buildReportRow_(item, card, fbsByChrtId, fboBySid, pricesByNm) {
       item.category || '',
       numberOrBlank_(item.purchasePrice),
       '', '',
-      formatDateTimeMsk_(new Date())
+      formatDateTimeMsk_(new Date()),
+      '', '', '', ''
     ];
   }
 
@@ -3622,6 +3908,7 @@ function buildReportRow_(item, card, fbsByChrtId, fboBySid, pricesByNm) {
   const fboQty = Number(fboBySid[sid] || 0);
   const title = safeWbTitle_(card, item);
   const category = safeWbCategory_(card, item);
+  const dimensions = extractIndexedWbDimensions_(card);
 
   return [
     nmID,
@@ -3636,8 +3923,21 @@ function buildReportRow_(item, card, fbsByChrtId, fboBySid, pricesByNm) {
     category,
     numberOrBlank_(item.purchasePrice),
     '', '',
-    formatDateTimeMsk_(new Date())
+    formatDateTimeMsk_(new Date()),
+    dimensions.lengthCm,
+    dimensions.widthCm,
+    dimensions.heightCm,
+    dimensions.weightKg
   ];
+}
+
+function extractIndexedWbDimensions_(card) {
+  return {
+    lengthCm: numberOrBlank_(card && card.lengthCm),
+    widthCm: numberOrBlank_(card && card.widthCm),
+    heightCm: numberOrBlank_(card && card.heightCm),
+    weightKg: numberOrBlank_(card && card.weightKg)
+  };
 }
 
 function safeWbTitle_(card, item) {
@@ -7982,6 +8282,7 @@ function upsertWbCards_(cards) {
   cards.forEach(function(card) {
     const vendor = String(card.vendorCode || card.article || '').trim();
     if (!vendor) return;
+    const dimensions = extractWbDimensions_(card);
     const row = [
       vendor,
       card.nmID || card.nmId || '',
@@ -7990,6 +8291,11 @@ function upsertWbCards_(cards) {
       card.subjectName || card.subject || '',
       JSON.stringify(extractBarcodes_(card)),
       JSON.stringify(extractChrtIds_(card)),
+      dimensions.lengthCm,
+      dimensions.widthCm,
+      dimensions.heightCm,
+      dimensions.weightKg,
+      dimensions.dimensionsJson,
       new Date().toISOString()
     ];
     const rowNum = rowByVendor[vendor];
@@ -8013,7 +8319,12 @@ function loadWbIndex_() {
       subjectName: values[i][4],
       barcodes: parseJson_(values[i][5], []),
       chrtIds: parseJson_(values[i][6], []),
-      updatedAt: values[i][7]
+      lengthCm: numberOrBlank_(values[i][7]),
+      widthCm: numberOrBlank_(values[i][8]),
+      heightCm: numberOrBlank_(values[i][9]),
+      weightKg: numberOrBlank_(values[i][10]),
+      dimensionsJson: values[i][11] || '',
+      updatedAt: values[i][12] || values[i][7]
     };
   }
   return { byVendor: byVendor };
@@ -8037,6 +8348,26 @@ function extractChrtIds_(card) {
     if (Number.isFinite(id) && id > 0 && out.indexOf(id) === -1) out.push(id);
   });
   return out;
+}
+
+function extractWbDimensions_(card) {
+  const raw = card && typeof card.dimensions === 'object' && card.dimensions !== null ? card.dimensions : {};
+  const dimensions = {
+    lengthCm: numberOrBlank_(firstPresent_(raw.length, raw.lengthCm, raw.depth)),
+    widthCm: numberOrBlank_(firstPresent_(raw.width, raw.widthCm)),
+    heightCm: numberOrBlank_(firstPresent_(raw.height, raw.heightCm)),
+    weightKg: numberOrBlank_(firstPresent_(raw.weight, raw.weightKg, raw.weightBrutto))
+  };
+  dimensions.dimensionsJson = Object.keys(raw).length ? JSON.stringify(raw) : '';
+  return dimensions;
+}
+
+function firstPresent_() {
+  for (let i = 0; i < arguments.length; i++) {
+    const value = arguments[i];
+    if (value !== null && value !== undefined && value !== '') return value;
+  }
+  return '';
 }
 
 // =========================
@@ -22904,11 +23235,14 @@ function onOpen(e) {
   const ui = SpreadsheetApp.getUi();
   ui.createMenu('SIMA/WB Автоматизация')
     .addSubMenu(ui.createMenu('Действия с новыми товарами')
-      .addItem('Вручную вставить новые товары во вкладку SIMA_XLSX_IMPORT', 'menuShowSimaXlsxImportInstructions')
-      .addItem('Перезаписать вкладку Каталог товарами из SIMA_XLSX_IMPORT', 'importSimaXlsxCatalog')
-      .addItem('Сверить каталог с ВБ', 'jobWbIndexCatalogItems')
-      .addItem('Обновить цены и остатки Сима', 'jobPurchasePrices')
-      .addItem('Собрать Отчёт WB', 'jobReport'))
+      .addItem('1. Вручную вставить новые товары во вкладку SIMA_XLSX_IMPORT', 'menuShowSimaXlsxImportInstructions')
+      .addItem('2. Записать каталог новыми товарами', 'importSimaXlsxCatalog')
+      .addSubMenu(ui.createMenu('3. Сверить каталог с ВБ')
+        .addItem('3. Сверить каталог с ВБ', 'menuStartOrContinueWbCatalogIndex')
+        .addItem('3.1. Показать статус сверки ВБ', 'menuShowWbCatalogIndexStatus')
+        .addItem('3.2. Сбросить и начать заново', 'menuResetAndRestartWbCatalogIndex'))
+      .addItem('4. Обновить цены и остатки Сима', 'jobPurchasePrices')
+      .addItem('5. Собрать Отчёт WB', 'jobReport'))
     .addSubMenu(ui.createMenu('Статус системы')
       .addItem('Проверить текущее состояние', 'menuDiagnoseCurrentAutomationState')
       .addItem('Проверить готовность первого цикла', 'menuDiagnoseFirstRealCycleReadiness')
@@ -23084,6 +23418,41 @@ function menuShowSimaXlsxImportInstructions() {
   SpreadsheetApp.getUi().alert(
     'Откройте вкладку SIMA_XLSX_IMPORT и вручную вставьте новые товары. ' +
     'После этого запустите пункт "Записать каталог новыми товарами".'
+  );
+}
+
+function menuStartOrContinueWbCatalogIndex() {
+  const status = refreshWbCatalogIndexStatusFromSheets_();
+  if (status.status === 'DONE') {
+    SpreadsheetApp.getUi().alert(buildWbCatalogIndexStatusMessage_(status));
+    return;
+  }
+
+  if (status.status === 'RUNNING') {
+    if (isWbCatalogIndexStatusStale_(status) || !hasWbCatalogIndexWorkerTrigger_()) {
+      scheduleWbCatalogIndexWorker_(WB_CATALOG_INDEX_TRIGGER_DELAY_MS);
+    }
+    SpreadsheetApp.getUi().alert(buildWbCatalogIndexStatusMessage_(readWbCatalogIndexStatus_()));
+    return;
+  }
+
+  startWbCatalogIndexRun_();
+  SpreadsheetApp.getUi().alert(
+    'Сверка каталога с ВБ запущена. Работа продолжится в фоне.\n\n' +
+    buildWbCatalogIndexStatusMessage_(readWbCatalogIndexStatus_())
+  );
+}
+
+function menuShowWbCatalogIndexStatus() {
+  SpreadsheetApp.getUi().alert(buildWbCatalogIndexStatusMessage_(refreshWbCatalogIndexStatusFromSheets_()));
+}
+
+function menuResetAndRestartWbCatalogIndex() {
+  resetWbCatalogIndexProgress_();
+  startWbCatalogIndexRun_();
+  SpreadsheetApp.getUi().alert(
+    'Сверка каталога с ВБ сброшена и запущена заново. Работа продолжится в фоне.\n\n' +
+    buildWbCatalogIndexStatusMessage_(readWbCatalogIndexStatus_())
   );
 }
 
@@ -24007,13 +24376,18 @@ function removeLegacyItemCacheSheet_() {
 
 function shouldContinueCatalogWbIndex_() {
   const p = PropertiesService.getScriptProperties();
-  if (p.getProperty('CATALOG_WB_INDEX_DONE_AT')) return false;
+  const counts = getWbCatalogIndexCounts_();
+  if (p.getProperty('CATALOG_WB_INDEX_DONE_AT') && counts.remaining <= 0 && counts.total > 0) return false;
+  if (p.getProperty('CATALOG_WB_INDEX_DONE_AT') && counts.remaining > 0) {
+    p.deleteProperty('CATALOG_WB_INDEX_DONE_AT');
+    writeWbCatalogIndexStatus_(Object.assign({}, counts, {
+      status: '',
+      doneAt: '',
+      updatedAt: new Date().toISOString()
+    }));
+  }
   if (p.getProperty('CATALOG_WB_SCAN_CURSOR_JSON')) return true;
-  const catalog = loadCatalogItemsSafe_();
-  if (!catalog.length) return false;
-  const index = loadWbIndex_();
-  const found = catalog.filter(function(x) { return !!index.byVendor[String(x.itemSid)]; }).length;
-  return found === 0;
+  return counts.total > 0 && counts.found === 0;
 }
 
 function getLastRunMs_(name) {
@@ -24146,6 +24520,7 @@ function ensureWbReportHeaders_() {
   sheet.setColumnWidths(19, 1, 130);
   sheet.setColumnWidths(20, 2, 110);
   sheet.setColumnWidths(22, 1, 170);
+  sheet.setColumnWidths(23, 4, 120);
 
   if (!sheet.getFilter()) {
     sheet.getRange(1, 1, Math.max(sheet.getLastRow(), 1), REPORT_COLUMNS.length).createFilter();
@@ -24166,16 +24541,19 @@ function writeWbReportPreservingFormulas_(rows) {
   sheet.getRange(dataStartRow, 1, clearRows, 8).clearContent();
   sheet.getRange(dataStartRow, 18, clearRows, 2).clearContent();
   sheet.getRange(dataStartRow, 22, clearRows, 1).clearContent();
+  sheet.getRange(dataStartRow, 23, clearRows, 4).clearContent();
 
   if (!writeRows) return;
 
   const blockAH = rows.map(function(row) { return row.slice(0, 8); });
   const blockRS = rows.map(function(row) { return [row[17] || '', row[18] || '']; });
   const blockV = rows.map(function(row) { return [row[21] || '']; });
+  const blockWZ = rows.map(function(row) { return [row[22] || '', row[23] || '', row[24] || '', row[25] || '']; });
 
   sheet.getRange(dataStartRow, 1, writeRows, 8).setValues(blockAH);
   sheet.getRange(dataStartRow, 18, writeRows, 2).setValues(blockRS);
   sheet.getRange(dataStartRow, 22, writeRows, 1).setValues(blockV);
+  sheet.getRange(dataStartRow, 23, writeRows, 4).setValues(blockWZ);
 
   sheet.getRange(dataStartRow, 1, writeRows, 1).setNumberFormat('0');
   sheet.getRange(dataStartRow, 2, writeRows, 1).setNumberFormat('0');
@@ -24185,6 +24563,8 @@ function writeWbReportPreservingFormulas_(rows) {
   sheet.getRange(dataStartRow, 8, writeRows, 1).setNumberFormat('0.00%');
   sheet.getRange(dataStartRow, 19, writeRows, 1).setNumberFormat('#,##0.00');
   sheet.getRange(dataStartRow, 22, writeRows, 1).setNumberFormat('dd.mm.yyyy, h:mm:ss');
+  sheet.getRange(dataStartRow, 23, writeRows, 3).setNumberFormat('#,##0.00');
+  sheet.getRange(dataStartRow, 26, writeRows, 1).setNumberFormat('#,##0.000');
 }
 
 function formatReportSheet_() {
