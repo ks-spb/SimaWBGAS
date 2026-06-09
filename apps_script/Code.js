@@ -995,6 +995,23 @@ const PURCHASE_PRICES_STATUS_PROPS = [
   'PURCHASE_PRICES_REMAINING',
   'PURCHASE_PRICES_LAST_SID'
 ];
+const SIMA_MIN_SELLABLE_BALANCE_UNITS = 15;
+const WB_REPORT_SYNC_WORKER_FUNCTION = 'wbReportSyncWorker';
+const WB_REPORT_SYNC_LEGACY_WORKER_FUNCTION = 'wbReportSyncWorker_';
+const WB_REPORT_SYNC_CURSOR_PROP = 'WB_REPORT_SYNC_CURSOR_JSON';
+const WB_REPORT_SYNC_STATUS_PROPS = [
+  'WB_REPORT_SYNC_STATUS',
+  'WB_REPORT_SYNC_STAGE',
+  'WB_REPORT_SYNC_STARTED_AT',
+  'WB_REPORT_SYNC_UPDATED_AT',
+  'WB_REPORT_SYNC_DONE_AT',
+  'WB_REPORT_SYNC_LAST_ERROR',
+  'WB_REPORT_SYNC_ROWS',
+  'WB_REPORT_SYNC_FOUND',
+  'WB_REPORT_SYNC_MISSING',
+  'WB_REPORT_SYNC_PRICE_PAGES',
+  'WB_REPORT_SYNC_PRICE_MATCHED'
+];
 
 const REPORT_COLUMNS = [
   'nmId WB',
@@ -1314,6 +1331,8 @@ const SCRIPT_PROPERTY_KNOWN_OPTIONAL_KEYS = [
   'WB_CARD_INDEX_MAX_RUN_MS',
   'WB_CARD_INDEX_PAGES_PER_RUN',
   'SIMA_PURCHASE_PRICES_BATCH_SIZE',
+  'WB_REPORT_PRICE_PAGES_PER_RUN',
+  'WB_REPORT_SYNC_MAX_RUN_MS',
   'WB_PRICE_UPLOAD_CHUNK_SIZE',
   'WB_PRICE_UPLOAD_SLEEP_MS',
   'WB_PRICE_UPLOAD_MAX_DISCOUNT',
@@ -1322,7 +1341,7 @@ const SCRIPT_PROPERTY_KNOWN_OPTIONAL_KEYS = [
 ];
 
 /** Префиксы ключей рантайма (интервалы, курсоры, алерты). */
-const SCRIPT_PROPERTY_RUNTIME_PREFIXES = ['LAST_', 'SCHED_LAST_', 'CATALOG_WB_', 'PURCHASE_PRICES_', 'ALERT_'];
+const SCRIPT_PROPERTY_RUNTIME_PREFIXES = ['LAST_', 'SCHED_LAST_', 'CATALOG_WB_', 'PURCHASE_PRICES_', 'WB_REPORT_SYNC_', 'ALERT_'];
 
 /** Кандидаты на устаревшие ключи (ручная чистка после превью). */
 const SCRIPT_PROPERTY_LEGACY_CANDIDATE_KEYS = [
@@ -2681,7 +2700,7 @@ function masterScheduler() {
       return;
     } else if (isIntervalDue_('REPORT', heavyReportSyncMs, now)) {
       heavyStageResult = 'REPORT_DONE';
-      jobReportCore_();
+      startOrContinueWbReportSyncRun_();
       setLastRun_('REPORT', now);
       return;
     }
@@ -3164,7 +3183,7 @@ function buildPurchasePricesStatusMessage_(status) {
   if (status.status === 'DONE') {
     return 'Цены и остатки Сима обновлены.\nОбработано: ' + status.processed + ' из ' + status.total +
       '.\nОбновлено из API Сима: ' + status.updated +
-      '.\nЗавершено: ' + (status.doneAt || 'не указано') + '.';
+      '.\nЗавершено: ' + formatDateTimeMskForDisplay_(status.doneAt) + '.';
   }
   if (status.status === 'ERROR') {
     return 'Обновление цен и остатков Сима остановилось с ошибкой.\nОшибка: ' + (status.lastError || 'не указана') +
@@ -3174,7 +3193,7 @@ function buildPurchasePricesStatusMessage_(status) {
     '.\nОсталось: ' + status.remaining +
     '.\nОбновлено из API Сима: ' + status.updated +
     '.\nПоследний item_sid: ' + (status.lastSid || 'нет') +
-    '.\nПоследнее обновление: ' + (status.updatedAt || 'не указано') + '.';
+    '.\nПоследнее обновление: ' + formatDateTimeMskForDisplay_(status.updatedAt) + '.';
 }
 
 function isPurchasePricesStatusStale_(status) {
@@ -3198,6 +3217,172 @@ function refreshPurchasePricesStatus_() {
     updatedAt: status.updatedAt || new Date().toISOString()
   });
   return readPurchasePricesStatus_();
+}
+
+/**
+ * Запускает новую фоновую сборку «Отчёт WB» или восстанавливает текущую.
+ * @returns {Object}
+ */
+function startOrContinueWbReportSyncRun_() {
+  const status = readWbReportSyncStatus_();
+  if (status.status === 'RUNNING') {
+    if (isWbReportSyncStatusStale_(status) || !hasWbReportSyncWorkerTrigger_()) ensureWbReportSyncWorkerTrigger_();
+    return readWbReportSyncStatus_();
+  }
+
+  resetWbReportSyncProgress_();
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().setProperty(WB_REPORT_SYNC_CURSOR_PROP, JSON.stringify({ stage: 'BUILD_ROWS' }));
+  writeWbReportSyncStatus_({
+    status: 'RUNNING',
+    stage: 'BUILD_ROWS',
+    startedAt: now,
+    updatedAt: now,
+    doneAt: '',
+    lastError: '',
+    rows: 0,
+    found: 0,
+    missing: 0,
+    pricePages: 0,
+    priceMatched: 0
+  });
+  scheduleWbReportSyncWorker_();
+  return readWbReportSyncStatus_();
+}
+
+function wbReportSyncWorker() {
+  return wbReportSyncWorker_();
+}
+
+function wbReportSyncWorker_() {
+  return withLock_('wb_report_sync_worker', function() {
+    const initialStatus = readWbReportSyncStatus_();
+    if (!initialStatus.status || initialStatus.status === 'DONE' || initialStatus.status === 'ERROR') {
+      removeWbReportSyncWorkerTriggers_();
+      return initialStatus;
+    }
+
+    try {
+      const result = jobReportCore_();
+      const status = readWbReportSyncStatus_();
+      if ((result && result.finished) || status.status === 'DONE' || status.status === 'ERROR') removeWbReportSyncWorkerTriggers_();
+      else ensureWbReportSyncWorkerTrigger_();
+      return status;
+    } catch (e) {
+      writeWbReportSyncStatus_({
+        status: 'ERROR',
+        updatedAt: new Date().toISOString(),
+        doneAt: '',
+        lastError: String(e && e.message ? e.message : e)
+      });
+      removeWbReportSyncWorkerTriggers_();
+      throw e;
+    }
+  });
+}
+
+function scheduleWbReportSyncWorker_() {
+  removeWbReportSyncWorkerTriggers_();
+  ScriptApp.newTrigger(WB_REPORT_SYNC_WORKER_FUNCTION)
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+  logInfo_('WB_REPORT_SYNC_WORKER_TRIGGER_SCHEDULED', {
+    workerFunction: WB_REPORT_SYNC_WORKER_FUNCTION,
+    intervalMinutes: 1,
+    mode: 'RECURRING_UNTIL_DONE'
+  });
+}
+
+function ensureWbReportSyncWorkerTrigger_() {
+  if (!hasWbReportSyncWorkerTrigger_()) scheduleWbReportSyncWorker_();
+}
+
+function hasWbReportSyncWorkerTrigger_() {
+  return ScriptApp.getProjectTriggers().some(function(trigger) {
+    return trigger.getHandlerFunction() === WB_REPORT_SYNC_WORKER_FUNCTION;
+  });
+}
+
+function removeWbReportSyncWorkerTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    const handler = trigger.getHandlerFunction();
+    if (handler === WB_REPORT_SYNC_WORKER_FUNCTION || handler === WB_REPORT_SYNC_LEGACY_WORKER_FUNCTION) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+}
+
+function readWbReportSyncStatus_() {
+  const p = PropertiesService.getScriptProperties();
+  const doneAt = p.getProperty('WB_REPORT_SYNC_DONE_AT') || '';
+  const status = p.getProperty('WB_REPORT_SYNC_STATUS') || (doneAt ? 'DONE' : '');
+  return {
+    status: status,
+    stage: p.getProperty('WB_REPORT_SYNC_STAGE') || '',
+    startedAt: p.getProperty('WB_REPORT_SYNC_STARTED_AT') || '',
+    updatedAt: p.getProperty('WB_REPORT_SYNC_UPDATED_AT') || '',
+    doneAt: doneAt,
+    lastError: p.getProperty('WB_REPORT_SYNC_LAST_ERROR') || '',
+    rows: Number(p.getProperty('WB_REPORT_SYNC_ROWS') || '0'),
+    found: Number(p.getProperty('WB_REPORT_SYNC_FOUND') || '0'),
+    missing: Number(p.getProperty('WB_REPORT_SYNC_MISSING') || '0'),
+    pricePages: Number(p.getProperty('WB_REPORT_SYNC_PRICE_PAGES') || '0'),
+    priceMatched: Number(p.getProperty('WB_REPORT_SYNC_PRICE_MATCHED') || '0'),
+    hasCursor: !!p.getProperty(WB_REPORT_SYNC_CURSOR_PROP)
+  };
+}
+
+function writeWbReportSyncStatus_(patch) {
+  const p = PropertiesService.getScriptProperties();
+  const data = {};
+  if (patch.status !== undefined) data.WB_REPORT_SYNC_STATUS = String(patch.status || '');
+  if (patch.stage !== undefined) data.WB_REPORT_SYNC_STAGE = String(patch.stage || '');
+  if (patch.startedAt !== undefined) data.WB_REPORT_SYNC_STARTED_AT = String(patch.startedAt || '');
+  if (patch.updatedAt !== undefined) data.WB_REPORT_SYNC_UPDATED_AT = String(patch.updatedAt || '');
+  if (patch.doneAt !== undefined) data.WB_REPORT_SYNC_DONE_AT = String(patch.doneAt || '');
+  if (patch.lastError !== undefined) data.WB_REPORT_SYNC_LAST_ERROR = String(patch.lastError || '');
+  if (patch.rows !== undefined) data.WB_REPORT_SYNC_ROWS = String(Number(patch.rows || 0));
+  if (patch.found !== undefined) data.WB_REPORT_SYNC_FOUND = String(Number(patch.found || 0));
+  if (patch.missing !== undefined) data.WB_REPORT_SYNC_MISSING = String(Number(patch.missing || 0));
+  if (patch.pricePages !== undefined) data.WB_REPORT_SYNC_PRICE_PAGES = String(Number(patch.pricePages || 0));
+  if (patch.priceMatched !== undefined) data.WB_REPORT_SYNC_PRICE_MATCHED = String(Number(patch.priceMatched || 0));
+  if (Object.keys(data).length) p.setProperties(data, false);
+}
+
+function resetWbReportSyncProgress_() {
+  const p = PropertiesService.getScriptProperties();
+  WB_REPORT_SYNC_STATUS_PROPS.concat([WB_REPORT_SYNC_CURSOR_PROP]).forEach(function(key) {
+    p.deleteProperty(key);
+  });
+  removeWbReportSyncWorkerTriggers_();
+}
+
+function buildWbReportSyncStatusMessage_(status) {
+  if (!status.status && !status.hasCursor) return 'Сборка «Отчёт WB» ещё не запускалась.';
+  if (status.status === 'DONE') {
+    return '«Отчёт WB» собран.\nСтрок: ' + status.rows +
+      '.\nКарточек найдено в WB: ' + status.found +
+      '.\nНе найдено в WB: ' + status.missing +
+      '.\nСтраниц цен WB: ' + status.pricePages +
+      '.\nЦен обновлено: ' + status.priceMatched +
+      '.\nЗавершено: ' + formatDateTimeMskForDisplay_(status.doneAt) + '.';
+  }
+  if (status.status === 'ERROR') {
+    return 'Сборка «Отчёт WB» остановилась с ошибкой.\nЭтап: ' + (status.stage || 'не указан') +
+      '.\nОшибка: ' + (status.lastError || 'не указана') + '.';
+  }
+  return 'Сборка «Отчёт WB» выполняется в фоне.\nЭтап: ' + (status.stage || 'не указан') +
+    '.\nСтрок: ' + status.rows +
+    '.\nСтраниц цен WB: ' + status.pricePages +
+    '.\nЦен обновлено: ' + status.priceMatched +
+    '.\nПоследнее обновление: ' + formatDateTimeMskForDisplay_(status.updatedAt) + '.';
+}
+
+function isWbReportSyncStatusStale_(status) {
+  const updatedAt = Date.parse(status && status.updatedAt ? status.updatedAt : '');
+  if (!Number.isFinite(updatedAt)) return true;
+  return Date.now() - updatedAt > 10 * 60 * 1000;
 }
 
 function buildWbCatalogCursorForRequest_(cursor, limit) {
@@ -3261,7 +3446,7 @@ function jobPurchasePrices() {
 }
 
 function jobReport() {
-  withLock_('report', jobReportCore_);
+  return withLock_('report_start', startOrContinueWbReportSyncRun_);
 }
 
 function jobReportHardFixV253() {
@@ -3907,6 +4092,7 @@ function finishPurchasePricesRun_(total, updated, lastSid) {
     requested: total,
     updated: Number(updated || 0),
     fields: ['price', 'balance'],
+    simaBalancePolicy: 'API balance < ' + SIMA_MIN_SELLABLE_BALANCE_UNITS + ' => Catalog balance 0',
     storage: 'Каталог'
   });
   return { finished: true, processed: total, total: total, updated: Number(updated || 0) };
@@ -3939,6 +4125,7 @@ function logPurchasePricesBatchDone_(plan, updatedCount, total, finished) {
     totalCatalogItems: total,
     batchSize: plan.batchSize,
     lastSid: plan.lastSid,
+    simaBalancePolicy: 'API balance < ' + SIMA_MIN_SELLABLE_BALANCE_UNITS + ' => Catalog balance 0',
     finished: finished
   });
 }
@@ -3959,10 +4146,21 @@ function mergePurchasePricesBatchRows_(catalog, bySid) {
     return Object.assign({}, row, {
       name: item.name || row.name,
       purchasePrice: item.price === null || item.price === undefined ? row.purchasePrice : item.price,
-      simaBalance: item.balance === null || item.balance === undefined ? row.simaBalance : item.balance,
+      simaBalance: item.balance === null || item.balance === undefined ? row.simaBalance : normalizeSimaCatalogBalanceForSale_(item.balance),
       updatedAt: updatedAt
     });
   });
+}
+
+/**
+ * Остаток меньше минимального порога не допускаем в продажу: в «Каталог» пишем 0.
+ * @param {number} apiBalance
+ * @returns {number}
+ */
+function normalizeSimaCatalogBalanceForSale_(apiBalance) {
+  const balance = Number(apiBalance);
+  if (!Number.isFinite(balance)) return 0;
+  return balance < SIMA_MIN_SELLABLE_BALANCE_UNITS ? 0 : balance;
 }
 
 function sortCatalogForPurchasePrices_(catalog) {
@@ -4017,9 +4215,17 @@ function assertPurchasePricesBatchRequestOk_(sids, items) {
 function jobReportCore_() {
   const cfg = getConfig_();
   ensureWbReportHeaders_();
+  const cursor = readWbReportSyncCursor_();
+  const stage = String(cursor.stage || 'BUILD_ROWS');
+  if (stage === 'PRICE_PAGES') return runWbReportPricePagesStage_(cfg, cursor);
+  if (stage === 'FINISH') return finishWbReportSyncRun_(cfg, cursor);
+  return runWbReportBuildRowsStage_(cfg);
+}
 
+function runWbReportBuildRowsStage_(cfg) {
   const catalog = loadCatalogItems_();
   const index = loadWbIndex_();
+  const existingPricesByNm = loadWbReportPricesByNm_();
   const found = [];
   const missing = [];
   catalog.forEach(function(item) {
@@ -4029,17 +4235,15 @@ function jobReportCore_() {
   });
 
   const reportItems = found.concat(missing);
-  const nmIds = unique_(found.map(function(x) { return String(x.card.nmID || ''); }).filter(Boolean));
   const chrtIds = [];
   found.forEach(function(x) { (x.card.chrtIds || []).forEach(function(id) { if (id) chrtIds.push(Number(id)); }); });
   const sids = reportItems.map(function(x) { return String(x.item.itemSid); });
 
   const fbsByChrtId = wbFetchFbsStocksByChrtIds_(cfg, unique_(chrtIds));
   const fboBySid = wbFetchFboStocksForSids_(cfg, sids);
-  const pricesByNm = wbFetchPricesForNmIds_(cfg, nmIds);
 
   const rows = reportItems.map(function(x) {
-    return buildReportRow_(x.item, x.card, fbsByChrtId, fboBySid, pricesByNm);
+    return buildReportRow_(x.item, x.card, fbsByChrtId, fboBySid, existingPricesByNm);
   });
   const dimensionsRows = rows.filter(function(row) {
     return row.slice(22, 26).some(function(value) { return value !== '' && value !== null && value !== undefined; });
@@ -4067,14 +4271,30 @@ function jobReportCore_() {
   writeWbReportPreservingFormulas_(rows);
   formatReportSheet_();
 
-  SpreadsheetApp.flush();
-  Utilities.sleep(2000);
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().setProperty(WB_REPORT_SYNC_CURSOR_PROP, JSON.stringify({
+    stage: 'PRICE_PAGES',
+    offset: 0,
+    pages: 0,
+    matched: 0,
+    rows: rows.length,
+    found: found.length,
+    missing: missing.length,
+    dimensionsRows: dimensionsRows
+  }));
+  writeWbReportSyncStatus_({
+    status: 'RUNNING',
+    stage: 'PRICE_PAGES',
+    updatedAt: now,
+    rows: rows.length,
+    found: found.length,
+    missing: missing.length,
+    pricePages: 0,
+    priceMatched: 0,
+    lastError: ''
+  });
 
-  if (PropertiesService.getScriptProperties().getProperty('WB_PRICE_UPLOAD_AFTER_REPORT') !== 'false') {
-    jobWbPriceControlCore_();
-  }
-
-  logInfo_('WB_REPORT_SYNC_DONE_V273_MISSING_OLD_LOGIC_PRICE_CONTROL', {
+  logInfo_('WB_REPORT_ROWS_BUILT_WAITING_PRICE_PAGES', {
     rows: rows.length,
     foundInWbContent: found.length,
     missingInWbContentMovedDown: missing.length,
@@ -4083,9 +4303,247 @@ function jobReportCore_() {
     preservedFormulaColumns: 'I:Q,T:U',
     dimensionsRows: dimensionsRows,
     dimensionsSource: 'WB_CONTENT_INDEX',
+    priceControlAfterReport: 'after WB price pages finish',
+    guarantee: 'missing rows: A empty, C status, D/G/H empty, E/F zero, R category, S purchase, V updated'
+  });
+  ensureWbReportSyncWorkerTrigger_();
+  return { finished: false, stage: 'PRICE_PAGES' };
+}
+
+function runWbReportPricePagesStage_(cfg, cursor) {
+  if (!cfg.wbApiToken) throw new Error('Missing WB_API_TOKEN');
+  const targets = loadWbReportPriceTargetRows_();
+  if (!targets.total) return finishWbReportSyncRun_(cfg, cursor);
+
+  const config = getWbReportPricePageConfig_();
+  const startedAt = Date.now();
+  let offset = Math.max(0, Number(cursor.offset || 0));
+  let pagesThisRun = 0;
+  let matchedThisRun = 0;
+  let finishedByEnd = false;
+
+  while (pagesThisRun < config.pagesPerRun && Date.now() - startedAt < config.maxRunMs) {
+    const page = fetchWbReportPricePage_(cfg, offset, config.limit);
+    const updates = mapWbReportPricePageUpdates_(page.goods, targets.byNm);
+    applyWbReportPriceUpdates_(updates);
+
+    pagesThisRun++;
+    matchedThisRun += updates.length;
+    if (page.goods.length < config.limit) {
+      finishedByEnd = true;
+      break;
+    }
+    offset += config.limit;
+    Utilities.sleep(config.pageDelayMs);
+  }
+
+  const nextPages = Number(cursor.pages || 0) + pagesThisRun;
+  const nextMatched = Number(cursor.matched || 0) + matchedThisRun;
+  const now = new Date().toISOString();
+
+  if (finishedByEnd) {
+    PropertiesService.getScriptProperties().setProperty(WB_REPORT_SYNC_CURSOR_PROP, JSON.stringify(Object.assign({}, cursor, {
+      stage: 'FINISH',
+      offset: offset,
+      pages: nextPages,
+      matched: nextMatched
+    })));
+    writeWbReportSyncStatus_({
+      status: 'RUNNING',
+      stage: 'FINISH',
+      updatedAt: now,
+      pricePages: nextPages,
+      priceMatched: nextMatched,
+      lastError: ''
+    });
+    ensureWbReportSyncWorkerTrigger_();
+    return { finished: false, stage: 'FINISH' };
+  }
+
+  PropertiesService.getScriptProperties().setProperty(WB_REPORT_SYNC_CURSOR_PROP, JSON.stringify(Object.assign({}, cursor, {
+    stage: 'PRICE_PAGES',
+    offset: offset,
+    pages: nextPages,
+    matched: nextMatched
+  })));
+  writeWbReportSyncStatus_({
+    status: 'RUNNING',
+    stage: 'PRICE_PAGES',
+    updatedAt: now,
+    pricePages: nextPages,
+    priceMatched: nextMatched,
+    lastError: ''
+  });
+  logInfo_('WB_REPORT_PRICE_PAGES_BATCH_DONE', {
+    pagesThisRun: pagesThisRun,
+    matchedThisRun: matchedThisRun,
+    nextOffset: offset,
+    totalPages: nextPages,
+    totalMatched: nextMatched
+  });
+  ensureWbReportSyncWorkerTrigger_();
+  return { finished: false, stage: 'PRICE_PAGES' };
+}
+
+function finishWbReportSyncRun_(cfg, cursor) {
+  formatReportSheet_();
+  writeWbReportMissingPricesFromSheet_();
+  SpreadsheetApp.flush();
+
+  if (PropertiesService.getScriptProperties().getProperty('WB_PRICE_UPLOAD_AFTER_REPORT') !== 'false') {
+    jobWbPriceControlCore_();
+  }
+
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().deleteProperty(WB_REPORT_SYNC_CURSOR_PROP);
+  writeWbReportSyncStatus_({
+    status: 'DONE',
+    stage: 'DONE',
+    updatedAt: now,
+    doneAt: now,
+    rows: Number(cursor.rows || 0),
+    found: Number(cursor.found || 0),
+    missing: Number(cursor.missing || 0),
+    pricePages: Number(cursor.pages || 0),
+    priceMatched: Number(cursor.matched || 0),
+    lastError: ''
+  });
+
+  logInfo_('WB_REPORT_SYNC_DONE_V273_MISSING_OLD_LOGIC_PRICE_CONTROL', {
+    rows: Number(cursor.rows || 0),
+    foundInWbContent: Number(cursor.found || 0),
+    missingInWbContentMovedDown: Number(cursor.missing || 0),
+    sortOrder: 'FBS_POSITIVE_TOP_THEN_FBO_POSITIVE_THEN_ZERO_THEN_MISSING',
+    overwrittenColumns: 'A:H,R:S,V,W:Z',
+    preservedFormulaColumns: 'I:Q,T:U',
+    dimensionsRows: Number(cursor.dimensionsRows || 0),
+    dimensionsSource: 'WB_CONTENT_INDEX',
+    wbPricePages: Number(cursor.pages || 0),
+    wbPricesMatched: Number(cursor.matched || 0),
     priceControlAfterReport: PropertiesService.getScriptProperties().getProperty('WB_PRICE_UPLOAD_AFTER_REPORT') !== 'false',
     guarantee: 'missing rows: A empty, C status, D/G/H empty, E/F zero, R category, S purchase, V updated'
   });
+  return { finished: true, stage: 'DONE' };
+}
+
+function readWbReportSyncCursor_() {
+  return parseJson_(PropertiesService.getScriptProperties().getProperty(WB_REPORT_SYNC_CURSOR_PROP), {});
+}
+
+function loadWbReportPricesByNm_() {
+  const out = {};
+  const sheet = getSheet_(APP.SHEETS.REPORT);
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return out;
+
+  const values = sheet.getRange(2, 1, lastRow - 1, 8).getValues();
+  values.forEach(function(row) {
+    const nmId = String(row[0] || '').trim();
+    if (!nmId) return;
+    out[nmId] = {
+      price: numberOrBlank_(row[6]),
+      discount: percentCellToPercentInt_(row[7])
+    };
+  });
+  return out;
+}
+
+function loadWbReportPriceTargetRows_() {
+  const sheet = getSheet_(APP.SHEETS.REPORT);
+  const lastRow = sheet.getLastRow();
+  const byNm = {};
+  if (lastRow < 2) return { byNm: byNm, total: 0 };
+
+  const values = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  values.forEach(function(row, idx) {
+    const nmId = String(row[0] || '').trim();
+    if (nmId) byNm[nmId] = idx + 2;
+  });
+  return { byNm: byNm, total: Object.keys(byNm).length };
+}
+
+function getWbReportPricePageConfig_() {
+  const pagesPerRunRaw = Number(PropertiesService.getScriptProperties().getProperty('WB_REPORT_PRICE_PAGES_PER_RUN') || '12');
+  const maxRunMsRaw = Number(PropertiesService.getScriptProperties().getProperty('WB_REPORT_SYNC_MAX_RUN_MS') || '210000');
+  return {
+    limit: 1000,
+    pagesPerRun: Math.max(1, Math.min(50, Number.isFinite(pagesPerRunRaw) ? Math.floor(pagesPerRunRaw) : 12)),
+    maxRunMs: Math.max(30000, Math.min(270000, Number.isFinite(maxRunMsRaw) ? Math.floor(maxRunMsRaw) : 210000)),
+    pageDelayMs: Number(PropertiesService.getScriptProperties().getProperty('WB_PRICES_PAGE_DELAY_MS') || '750')
+  };
+}
+
+function fetchWbReportPricePage_(cfg, offset, limit) {
+  const url = APP.URLS.WB_PRICES + '/api/v2/list/goods/filter?limit=' + limit + '&offset=' + encodeURIComponent(offset);
+  const res = requestJson_('GET', url, null, { Authorization: cfg.wbApiToken });
+  if (!res.ok) {
+    logError_('WB_REPORT_PRICE_PAGE_FAILED', new Error('HTTP ' + res.status), { offset: offset, data: res.data });
+    throw new Error('WB price page failed: HTTP ' + res.status);
+  }
+  return {
+    goods: Array.isArray(res.data && res.data.data && res.data.data.listGoods)
+      ? res.data.data.listGoods
+      : []
+  };
+}
+
+function mapWbReportPricePageUpdates_(goods, targetRowsByNm) {
+  const byRow = {};
+  (goods || []).forEach(function(g) {
+    const nmId = String(g.nmID || g.nmId || '').trim();
+    const row = targetRowsByNm[nmId];
+    if (!row) return;
+
+    const sizes = Array.isArray(g.sizes) ? g.sizes : [];
+    const firstSize = sizes[0] || {};
+    const price = Number(firstSize.price || g.price || 0);
+    const discount = typeof g.discount === 'number' ? g.discount : Number(g.discount || 0);
+    byRow[String(row)] = {
+      row: row,
+      price: price > 0 ? price : '',
+      discount: Number.isFinite(discount) ? discount / 100 : ''
+    };
+  });
+  return Object.keys(byRow).map(function(key) { return byRow[key]; });
+}
+
+function applyWbReportPriceUpdates_(updates) {
+  if (!updates || !updates.length) return;
+  const sheet = getSheet_(APP.SHEETS.REPORT);
+  const sorted = updates.slice().sort(function(a, b) { return a.row - b.row; });
+  let startRow = sorted[0].row;
+  let values = [];
+  let previousRow = startRow - 1;
+
+  sorted.forEach(function(update) {
+    if (update.row !== previousRow + 1) {
+      flushWbReportPriceUpdateGroup_(sheet, startRow, values);
+      startRow = update.row;
+      values = [];
+    }
+    values.push([update.price, update.discount]);
+    previousRow = update.row;
+  });
+  flushWbReportPriceUpdateGroup_(sheet, startRow, values);
+}
+
+function flushWbReportPriceUpdateGroup_(sheet, startRow, values) {
+  if (!values || !values.length) return;
+  sheet.getRange(startRow, 7, values.length, 2).setValues(values);
+}
+
+function writeWbReportMissingPricesFromSheet_() {
+  const sheet = getSheet_(APP.SHEETS.REPORT);
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return writeWbPriceMissingSheet_([], {});
+
+  const values = sheet.getRange(2, 1, lastRow - 1, 7).getValues();
+  const missing = [];
+  values.forEach(function(row) {
+    const nmId = String(row[0] || '').trim();
+    if (nmId && numberOrBlank_(row[6]) === '') missing.push(nmId);
+  });
+  writeWbPriceMissingSheet_(missing, {});
 }
 
 // =========================
@@ -22765,7 +23223,9 @@ function buildWbReportRefreshStagePlan_() {
       writesSheets: ['Отчёт WB'],
       externalApis: ['WB Marketplace stocks', 'WB Statistics stocks', 'WB Prices readback'],
       longTask: true,
-      preservesColumnsRu: 'Пишет только A:H, R:S, V; формулы I:Q, T:U сохраняются.'
+      cursorProperty: 'WB_REPORT_SYNC_CURSOR_JSON',
+      limitsRu: 'Строки отчёта строятся отдельно; цены WB догружаются страницами по offset через worker.',
+      preservesColumnsRu: 'Пишет только A:H, R:S, V, W:Z; формулы I:Q, T:U сохраняются.'
     },
     {
       id: 'MAPPING_CONTROL',
@@ -23821,7 +24281,10 @@ function onOpen(e) {
         .addItem('4. Обновить цены и остатки Сима', 'menuStartOrContinuePurchasePrices')
         .addItem('4.1. Показать статус обновления Сима', 'menuShowPurchasePricesStatus')
         .addItem('4.2. Сбросить и начать заново', 'menuResetAndRestartPurchasePrices'))
-      .addItem('5. Собрать Отчёт WB', 'jobReport'))
+      .addSubMenu(ui.createMenu('5. Собрать Отчёт WB')
+        .addItem('5. Собрать Отчёт WB', 'menuStartOrContinueWbReportSync')
+        .addItem('5.1. Показать статус сборки Отчёта WB', 'menuShowWbReportSyncStatus')
+        .addItem('5.2. Сбросить и начать заново', 'menuResetAndRestartWbReportSync')))
     .addSubMenu(ui.createMenu('Статус системы')
       .addItem('Проверить текущее состояние', 'menuDiagnoseCurrentAutomationState')
       .addItem('Проверить готовность первого цикла', 'menuDiagnoseFirstRealCycleReadiness')
@@ -24060,6 +24523,34 @@ function menuResetAndRestartPurchasePrices() {
   SpreadsheetApp.getUi().alert(
     'Обновление цен и остатков Сима сброшено и запущено заново. Работа продолжится в фоне.\n\n' +
     buildPurchasePricesStatusMessage_(readPurchasePricesStatus_())
+  );
+}
+
+function menuStartOrContinueWbReportSync() {
+  const status = readWbReportSyncStatus_();
+  if (status.status === 'RUNNING') {
+    if (isWbReportSyncStatusStale_(status) || !hasWbReportSyncWorkerTrigger_()) ensureWbReportSyncWorkerTrigger_();
+    SpreadsheetApp.getUi().alert(buildWbReportSyncStatusMessage_(readWbReportSyncStatus_()));
+    return;
+  }
+
+  jobReport();
+  SpreadsheetApp.getUi().alert(
+    'Сборка «Отчёт WB» запущена. Работа продолжится в фоне.\n\n' +
+    buildWbReportSyncStatusMessage_(readWbReportSyncStatus_())
+  );
+}
+
+function menuShowWbReportSyncStatus() {
+  SpreadsheetApp.getUi().alert(buildWbReportSyncStatusMessage_(readWbReportSyncStatus_()));
+}
+
+function menuResetAndRestartWbReportSync() {
+  resetWbReportSyncProgress_();
+  jobReport();
+  SpreadsheetApp.getUi().alert(
+    'Сборка «Отчёт WB» сброшена и запущена заново. Работа продолжится в фоне.\n\n' +
+    buildWbReportSyncStatusMessage_(readWbReportSyncStatus_())
   );
 }
 
