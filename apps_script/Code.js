@@ -1012,6 +1012,10 @@ const WB_REPORT_SYNC_STATUS_PROPS = [
   'WB_REPORT_SYNC_PRICE_PAGES',
   'WB_REPORT_SYNC_PRICE_MATCHED'
 ];
+const WB_REPORT_SYNC_LOCK_WAIT_MS = 30000;
+const LOCK_WAIT_OVERRIDES_MS = {
+  wb_report_sync_worker: WB_REPORT_SYNC_LOCK_WAIT_MS
+};
 
 const REPORT_COLUMNS = [
   'nmId WB',
@@ -24262,6 +24266,28 @@ function testTriggerLockBudgetFixture() {
   return payload;
 }
 
+function testWbReportWorkerLockWaitOverrideFixture() {
+  const defaultWaitMs = getLockWaitMs_('purchase_prices_worker');
+  const reportWaitMs = getLockWaitMs_('wb_report_sync_worker');
+  const checks = {
+    defaultUsesAppLockWait: defaultWaitMs === APP.LOCK_WAIT_MS,
+    reportWaitLongerThanDefault: reportWaitMs > APP.LOCK_WAIT_MS,
+    reportWaitWithinAppsScriptBudget: reportWaitMs <= 30000
+  };
+  const payload = {
+    dryRun: true,
+    pass: Object.keys(checks).every(function(k) { return checks[k] === true; }),
+    fixtureOnly: true,
+    production: false,
+    checks: checks,
+    defaultWaitMs: defaultWaitMs,
+    wbReportWaitMs: reportWaitMs,
+    reason: 'WB report worker waits through adjacent background batches before BUILD_ROWS.'
+  };
+  logInfo_('TEST_WB_REPORT_WORKER_LOCK_WAIT_OVERRIDE_FIXTURE', payload);
+  return payload;
+}
+
 /**
  * Patch №19: кастомное меню Google Sheets. UI-only: не пишет в Sheets, не меняет
  * Script Properties, не создаёт triggers и не делает внешние API вызовы.
@@ -24923,6 +24949,7 @@ function runFullSafetyDryRunSuiteManual() {
   steps.push(runSafeSuiteStep_('triggerInstallPlanDryRun', 'previewTriggerInstallPlanDryRun', typeof previewTriggerInstallPlanDryRun === 'function' ? previewTriggerInstallPlanDryRun : null));
   steps.push(runSafeSuiteStep_('triggerPlanSafetyFixture', 'testTriggerPlanSafetyFixture', typeof testTriggerPlanSafetyFixture === 'function' ? testTriggerPlanSafetyFixture : null));
   steps.push(runSafeSuiteStep_('triggerLockBudgetFixture', 'testTriggerLockBudgetFixture', typeof testTriggerLockBudgetFixture === 'function' ? testTriggerLockBudgetFixture : null));
+  steps.push(runSafeSuiteStep_('wbReportWorkerLockWaitOverrideFixture', 'testWbReportWorkerLockWaitOverrideFixture', typeof testWbReportWorkerLockWaitOverrideFixture === 'function' ? testWbReportWorkerLockWaitOverrideFixture : null));
   // Patch #22: Trigger worker wrapper / lock / budget / progress logging (no external API, no trigger install)
   steps.push(runSafeSuiteStep_('triggerWorkerWrapperFixture', 'testTriggerWorkerWrapperFixture', typeof testTriggerWorkerWrapperFixture === 'function' ? testTriggerWorkerWrapperFixture : null));
   steps.push(runSafeSuiteStep_('triggerWorkerLockBusyFixture', 'testTriggerWorkerLockBusyFixture', typeof testTriggerWorkerLockBusyFixture === 'function' ? testTriggerWorkerLockBusyFixture : null));
@@ -25028,6 +25055,7 @@ function getFullSafetyDryRunSuiteRegisteredFnNamesForAudit_() {
     'previewTriggerInstallPlanDryRun',
     'testTriggerPlanSafetyFixture',
     'testTriggerLockBudgetFixture',
+    'testWbReportWorkerLockWaitOverrideFixture',
     'testMenuActionResultSummaryFixture',
     'testMenuDangerousActionsListedFixture'
   ];
@@ -25427,10 +25455,18 @@ function requiredProp_(key) {
   return v;
 }
 
+function getLockWaitMs_(name) {
+  const key = String(name || '').trim();
+  const override = LOCK_WAIT_OVERRIDES_MS[key];
+  const waitMs = override !== undefined ? Number(override) : Number(APP.LOCK_WAIT_MS || 0);
+  return Number.isFinite(waitMs) && waitMs >= 0 ? waitMs : 0;
+}
+
 function withLock_(name, fn) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(APP.LOCK_WAIT_MS)) {
-    logInfo_('SKIP_LOCKED_V273', { name: name });
+  const waitMs = getLockWaitMs_(name);
+  if (!lock.tryLock(waitMs)) {
+    logInfo_('SKIP_LOCKED_V273', { name: name, waitMs: waitMs });
     return;
   }
   try { return fn(); }
