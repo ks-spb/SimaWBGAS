@@ -974,7 +974,9 @@ const WB_CATALOG_INDEX_STATUS_PROPS = [
   'CATALOG_WB_INDEX_FOUND',
   'CATALOG_WB_INDEX_REMAINING',
   'CATALOG_WB_INDEX_SCANNED_CARDS',
-  'CATALOG_WB_INDEX_PAGES'
+  'CATALOG_WB_INDEX_PAGES',
+  'CATALOG_WB_INDEX_ZERO_MATCH_RUNS',
+  'CATALOG_WB_INDEX_LAST_CURSOR_SIGNATURE'
 ];
 
 const REPORT_COLUMNS = [
@@ -2740,6 +2742,9 @@ function startWbCatalogIndexRun_() {
       status: 'RUNNING',
       startedAt: status.startedAt || now,
       updatedAt: now,
+      doneAt: '',
+      zeroMatchRuns: 0,
+      lastCursorSignature: '',
       lastError: ''
     }));
     scheduleWbCatalogIndexWorker_(WB_CATALOG_INDEX_TRIGGER_DELAY_MS);
@@ -2753,7 +2758,7 @@ function wbCatalogIndexWorker() {
 function wbCatalogIndexWorker_() {
   withLock_('wb_catalog_index_worker', function() {
     const initialStatus = readWbCatalogIndexStatus_();
-    if (initialStatus.status === 'DONE' || initialStatus.status === 'ERROR') {
+    if (initialStatus.status === 'DONE' || initialStatus.status === 'SCAN_FINISHED' || initialStatus.status === 'ERROR') {
       removeWbCatalogIndexWorkerTriggers_();
       return;
     }
@@ -2761,7 +2766,7 @@ function wbCatalogIndexWorker_() {
     try {
       const result = jobWbIndexCatalogItemsCore_();
       const status = readWbCatalogIndexStatus_();
-      if ((result && result.finished) || status.status === 'DONE' || status.status === 'ERROR') removeWbCatalogIndexWorkerTriggers_();
+      if ((result && result.finished) || status.status === 'DONE' || status.status === 'SCAN_FINISHED' || status.status === 'ERROR') removeWbCatalogIndexWorkerTriggers_();
       else ensureWbCatalogIndexWorkerTrigger_();
     } catch (e) {
       writeWbCatalogIndexStatus_({
@@ -2824,6 +2829,8 @@ function readWbCatalogIndexStatus_() {
     remaining: Number(p.getProperty('CATALOG_WB_INDEX_REMAINING') || '0'),
     scannedCards: Number(p.getProperty('CATALOG_WB_INDEX_SCANNED_CARDS') || '0'),
     pages: Number(p.getProperty('CATALOG_WB_INDEX_PAGES') || '0'),
+    zeroMatchRuns: Number(p.getProperty('CATALOG_WB_INDEX_ZERO_MATCH_RUNS') || '0'),
+    lastCursorSignature: p.getProperty('CATALOG_WB_INDEX_LAST_CURSOR_SIGNATURE') || '',
     hasCursor: !!p.getProperty('CATALOG_WB_SCAN_CURSOR_JSON')
   };
 }
@@ -2841,6 +2848,8 @@ function writeWbCatalogIndexStatus_(patch) {
   if (patch.remaining !== undefined) data.CATALOG_WB_INDEX_REMAINING = String(Number(patch.remaining || 0));
   if (patch.scannedCards !== undefined) data.CATALOG_WB_INDEX_SCANNED_CARDS = String(Number(patch.scannedCards || 0));
   if (patch.pages !== undefined) data.CATALOG_WB_INDEX_PAGES = String(Number(patch.pages || 0));
+  if (patch.zeroMatchRuns !== undefined) data.CATALOG_WB_INDEX_ZERO_MATCH_RUNS = String(Number(patch.zeroMatchRuns || 0));
+  if (patch.lastCursorSignature !== undefined) data.CATALOG_WB_INDEX_LAST_CURSOR_SIGNATURE = String(patch.lastCursorSignature || '');
   if (Object.keys(data).length) p.setProperties(data, false);
 }
 
@@ -2860,6 +2869,14 @@ function buildWbCatalogIndexStatusMessage_(status) {
   if (status.status === 'DONE') {
     return 'Весь каталог сверен.\nНайдено: ' + status.found + ' из ' + status.total + '.\nЗавершено: ' + (status.doneAt || 'не указано') + '.';
   }
+  if (status.status === 'SCAN_FINISHED') {
+    return 'Сверка завершена: WB-каталог просмотрен до конца.\nНайдено: ' + status.found + ' из ' + status.total +
+      '.\nНе найдено в WB: ' + status.remaining +
+      '.\nПросканировано карточек WB: ' + status.scannedCards +
+      '.\nСтраниц WB: ' + status.pages +
+      '.\nЗавершено: ' + (status.doneAt || status.updatedAt || 'не указано') +
+      '.\n\nЕсли эти товары появились в WB позже, снова нажмите "3. Сверить каталог с ВБ".';
+  }
   if (status.status === 'ERROR') {
     return 'Сверка ВБ остановилась с ошибкой.\nОшибка: ' + (status.lastError || 'не указана') + '.\nНайдено: ' + status.found + ' из ' + status.total + '.';
   }
@@ -2867,6 +2884,7 @@ function buildWbCatalogIndexStatusMessage_(status) {
     '.\nОсталось: ' + status.remaining +
     '.\nПросканировано карточек WB: ' + status.scannedCards +
     '.\nСтраниц WB: ' + status.pages +
+    '.\nЗапусков подряд без новых совпадений: ' + status.zeroMatchRuns +
     '.\nПоследнее обновление: ' + (status.updatedAt || 'не указано') + '.';
 }
 
@@ -2894,12 +2912,28 @@ function refreshWbCatalogIndexStatusFromSheets_() {
   const counts = getWbCatalogIndexCounts_();
   const now = new Date().toISOString();
   const isComplete = counts.total > 0 && counts.remaining === 0;
+  const looksLikeFinishedScanWithMissing = counts.total > 0 && counts.remaining > 0 && !status.hasCursor && (
+    status.status === 'SCAN_FINISHED' ||
+    status.status === 'DONE' ||
+    (status.status === 'RUNNING' && Number(status.scannedCards || 0) > 0)
+  );
 
   if (isComplete) {
     writeWbCatalogIndexStatus_(Object.assign({}, counts, {
       status: 'DONE',
       updatedAt: now,
       doneAt: status.doneAt || now,
+      lastError: ''
+    }));
+    props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
+    return readWbCatalogIndexStatus_();
+  }
+
+  if (looksLikeFinishedScanWithMissing) {
+    writeWbCatalogIndexStatus_(Object.assign({}, counts, {
+      status: 'SCAN_FINISHED',
+      updatedAt: now,
+      doneAt: status.doneAt || status.updatedAt || now,
       lastError: ''
     }));
     props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
@@ -2929,7 +2963,7 @@ function saveWbCatalogIndexScanProgress_(props, payload) {
   if (finished) props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
   else props.setProperty('CATALOG_WB_SCAN_CURSOR_JSON', JSON.stringify(payload.cursor || {}));
   writeWbCatalogIndexStatus_({
-    status: finished ? 'DONE' : 'RUNNING',
+    status: resolveWbCatalogIndexProgressStatus_(finished, payload.found, payload.total),
     updatedAt: now,
     doneAt: finished ? now : '',
     total: payload.total,
@@ -2937,8 +2971,54 @@ function saveWbCatalogIndexScanProgress_(props, payload) {
     remaining: Math.max(0, Number(payload.total || 0) - Number(payload.found || 0)),
     pages: payload.pages,
     scannedCards: payload.scannedCards,
+    zeroMatchRuns: payload.zeroMatchRuns,
+    lastCursorSignature: wbCatalogCursorSignature_(payload.cursor || {}),
     lastError: ''
   });
+}
+
+function resolveWbCatalogIndexProgressStatus_(finished, found, total) {
+  if (!finished) return 'RUNNING';
+  return Number(found || 0) >= Number(total || 0) && Number(total || 0) > 0 ? 'DONE' : 'SCAN_FINISHED';
+}
+
+function buildWbCatalogCursorForRequest_(cursor, limit) {
+  const requestCursor = { limit: limit };
+  if (cursor && cursor.updatedAt) requestCursor.updatedAt = cursor.updatedAt;
+  const nmId = Number(cursor && (cursor.nmID || cursor.nmId || cursor.nmid || 0));
+  if (Number.isFinite(nmId) && nmId > 0) requestCursor.nmID = nmId;
+  return requestCursor;
+}
+
+function normalizeWbCatalogCursorForStorage_(cursor) {
+  const out = {};
+  if (cursor && cursor.updatedAt) out.updatedAt = cursor.updatedAt;
+  const nmId = Number(cursor && (cursor.nmID || cursor.nmId || cursor.nmid || 0));
+  if (Number.isFinite(nmId) && nmId > 0) out.nmID = nmId;
+  return out;
+}
+
+function isLastWbCatalogCursorPage_(cursor, cardsCount, limit) {
+  const total = Number(cursor && cursor.total);
+  if (Number.isFinite(total)) return total < limit;
+  return Number(cardsCount || 0) < limit;
+}
+
+function wbCatalogCursorSignature_(cursor) {
+  if (!cursor) return '';
+  const updatedAt = String(cursor.updatedAt || '').trim();
+  const nmId = String(cursor.nmID || cursor.nmId || cursor.nmid || '').trim();
+  return updatedAt || nmId ? updatedAt + '|' + nmId : '';
+}
+
+function sampleMissingWbCatalogVendorCodes_(targetSet, foundSet, limit) {
+  const out = [];
+  targetSet.forEach(function(code) {
+    if (out.length >= limit) return;
+    const s = String(code || '').trim();
+    if (s && !foundSet.has(s)) out.push(s);
+  });
+  return out;
 }
 
 function setFastWbScanSafeDefaults() {
@@ -3315,22 +3395,27 @@ function jobWbIndexCatalogItemsCore_() {
   let scannedCards = 0;
   let matchedThisRun = 0;
   let finishedByEndOfWb = false;
+  let cursorStalled = false;
+  let stalledCursorSignature = '';
   const previousStatus = readWbCatalogIndexStatus_();
   const cumulativeBasePages = Number(previousStatus.pages || 0);
   const cumulativeBaseScannedCards = Number(previousStatus.scannedCards || 0);
+  let zeroMatchRuns = Number(previousStatus.zeroMatchRuns || 0);
   saveWbCatalogIndexScanProgress_(props, {
     cursor: cursor,
     total: targetSet.size,
     found: foundSet.size,
     pages: cumulativeBasePages,
     scannedCards: cumulativeBaseScannedCards,
+    zeroMatchRuns: zeroMatchRuns,
     finished: false
   });
 
   while (pages < pagesPerRun && Date.now() - started < maxRunMs && foundSet.size < targetSet.size) {
+    const requestCursor = buildWbCatalogCursorForRequest_(cursor, 100);
     const body = {
       settings: {
-        cursor: Object.assign({ limit: 100 }, cursor || {}),
+        cursor: requestCursor,
         filter: { withPhoto: -1 }
       }
     };
@@ -3362,7 +3447,11 @@ function jobWbIndexCatalogItemsCore_() {
     if (pageMatchedCards.length) upsertWbCards_(pageMatchedCards);
 
     const nextCursor = res.data && res.data.cursor ? res.data.cursor : {};
-    if (!cards.length || cards.length < 100 || !nextCursor.updatedAt) {
+    const nextStoredCursor = normalizeWbCatalogCursorForStorage_(nextCursor);
+    const requestCursorSignature = wbCatalogCursorSignature_(requestCursor);
+    const nextCursorSignature = wbCatalogCursorSignature_(nextStoredCursor);
+    const isLastPage = isLastWbCatalogCursorPage_(nextCursor, cards.length, 100);
+    if (!cards.length || isLastPage || !nextCursorSignature) {
       finishedByEndOfWb = true;
       cursor = {};
       saveWbCatalogIndexScanProgress_(props, {
@@ -3371,17 +3460,27 @@ function jobWbIndexCatalogItemsCore_() {
         found: foundSet.size,
         pages: cumulativeBasePages + pages,
         scannedCards: cumulativeBaseScannedCards + scannedCards,
+        zeroMatchRuns: zeroMatchRuns,
         finished: true
       });
       break;
     }
-    cursor = nextCursor;
+
+    if (requestCursorSignature && requestCursorSignature === nextCursorSignature) {
+      cursorStalled = true;
+      stalledCursorSignature = nextCursorSignature;
+      cursor = nextStoredCursor;
+      break;
+    }
+
+    cursor = nextStoredCursor;
     saveWbCatalogIndexScanProgress_(props, {
       cursor: cursor,
       total: targetSet.size,
       found: foundSet.size,
       pages: cumulativeBasePages + pages,
       scannedCards: cumulativeBaseScannedCards + scannedCards,
+      zeroMatchRuns: zeroMatchRuns,
       finished: foundSet.size >= targetSet.size
     });
 
@@ -3390,11 +3489,59 @@ function jobWbIndexCatalogItemsCore_() {
   }
 
   const finished = finishedByEndOfWb || foundSet.size >= targetSet.size;
+  zeroMatchRuns = matchedThisRun > 0 ? 0 : zeroMatchRuns + 1;
+  if (cursorStalled) {
+    writeWbCatalogIndexStatus_({
+      status: 'ERROR',
+      updatedAt: new Date().toISOString(),
+      lastError: 'WB Content API вернул тот же cursor, сканирование остановлено для защиты от зацикливания',
+      zeroMatchRuns: zeroMatchRuns,
+      lastCursorSignature: stalledCursorSignature
+    });
+    logError_('WB_INDEX_CATALOG_CURSOR_STALLED_V273', new Error('WB Content API returned same cursor'), {
+      cursorSignature: stalledCursorSignature,
+      pages: pages,
+      scannedCards: scannedCards,
+      matchedThisRun: matchedThisRun,
+      remainingSample: sampleMissingWbCatalogVendorCodes_(targetSet, foundSet, 20)
+    });
+    return { finished: false, cursorStalled: true };
+  }
+
   if (finished) {
     props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
-    props.setProperty('CATALOG_WB_INDEX_DONE_AT', new Date().toISOString());
   } else {
     props.setProperty('CATALOG_WB_SCAN_CURSOR_JSON', JSON.stringify(cursor || {}));
+  }
+
+  const finishedAt = new Date().toISOString();
+  const progressStatus = resolveWbCatalogIndexProgressStatus_(finished, foundSet.size, targetSet.size);
+  if (finished) props.setProperty('CATALOG_WB_INDEX_DONE_AT', finishedAt);
+
+  writeWbCatalogIndexStatus_({
+    status: progressStatus,
+    updatedAt: finishedAt,
+    doneAt: finished ? finishedAt : '',
+    total: targetSet.size,
+    found: foundSet.size,
+    remaining: Math.max(0, targetSet.size - foundSet.size),
+    pages: cumulativeBasePages + pages,
+    scannedCards: cumulativeBaseScannedCards + scannedCards,
+    zeroMatchRuns: zeroMatchRuns,
+    lastCursorSignature: wbCatalogCursorSignature_(cursor || {})
+  });
+
+  if (!finished && matchedThisRun === 0) {
+    logInfo_('WB_INDEX_CATALOG_SCAN_NO_MATCH_BATCH_V273', {
+      foundAfterRun: foundSet.size,
+      remainingAfterRun: Math.max(0, targetSet.size - foundSet.size),
+      zeroMatchRuns: zeroMatchRuns,
+      pages: pages,
+      scannedCards: scannedCards,
+      cursorSignature: wbCatalogCursorSignature_(cursor || {}),
+      remainingSample: sampleMissingWbCatalogVendorCodes_(targetSet, foundSet, 20),
+      hint: 'Если zeroMatchRuns растёт, проверьте, что Артикул продавца WB точно равен item_sid из вкладки Каталог; карточки, которых нет в WB, в _WB_CARD_INDEX не появятся.'
+    });
   }
 
   logInfo_('WB_INDEX_CATALOG_SCAN_BATCH_DONE_V273', {
@@ -3406,10 +3553,14 @@ function jobWbIndexCatalogItemsCore_() {
     scannedCards: scannedCards,
     finished: finished,
     finishedByEndOfWb: finishedByEndOfWb,
+    zeroMatchRuns: zeroMatchRuns,
+    cursorSignature: wbCatalogCursorSignature_(cursor || {}),
     pagesPerRun: pagesPerRun,
     sleepMs: sleepMs,
     elapsedMs: Date.now() - started
   });
+
+  return { finished: finished };
 }
 
 function jobPurchasePricesCore_() {
@@ -24376,15 +24527,17 @@ function removeLegacyItemCacheSheet_() {
 
 function shouldContinueCatalogWbIndex_() {
   const p = PropertiesService.getScriptProperties();
+  const status = readWbCatalogIndexStatus_();
   const counts = getWbCatalogIndexCounts_();
   if (p.getProperty('CATALOG_WB_INDEX_DONE_AT') && counts.remaining <= 0 && counts.total > 0) return false;
   if (p.getProperty('CATALOG_WB_INDEX_DONE_AT') && counts.remaining > 0) {
-    p.deleteProperty('CATALOG_WB_INDEX_DONE_AT');
     writeWbCatalogIndexStatus_(Object.assign({}, counts, {
-      status: '',
-      doneAt: '',
+      status: 'SCAN_FINISHED',
+      doneAt: status.doneAt || status.updatedAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     }));
+    p.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
+    return false;
   }
   if (p.getProperty('CATALOG_WB_SCAN_CURSOR_JSON')) return true;
   return counts.total > 0 && counts.found === 0;
