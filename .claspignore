@@ -1,0 +1,16 @@
+/.git/
+/node_modules/
+**/.DS_Store
+*.md
+*.pdf
+*.txt
+*.tmp
+*.log
+*.bak
+*.zip
+*.xlsx
+*.xls
+*.csv
+*.png
+*.jpg
+*.jpeg

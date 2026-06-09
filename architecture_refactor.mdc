@@ -1,0 +1,25 @@
+# Architecture Refactor Rules
+
+Before implementation, propose the target file structure.
+
+Design the file structure first, then write the code.
+
+Keep functions at 30-40 lines maximum. If a function is longer than 40 lines, split it.
+
+Duplication is forbidden. If repetition occurs more than once, extract it into a helper, class, or reusable module.
+
+Small private helper methods are mandatory for non-trivial logic.
+
+Docstrings and type hints are mandatory for new Python modules. For JavaScript and Google Apps Script modules, use JSDoc for public functions and non-obvious data structures.
+
+Complex logic must go through clear layers: application, domain, repositories, and services.
+
+Do not mix IO, API calls, and business logic in a single function.
+
+Immediately choose appropriate patterns for the task: Strategy for variable behavior, State for states, Observer for notifications, Repository for data access, and other patterns where they fit naturally.
+
+Do not write flat code with the intention of refactoring later. Structure code according to the chosen patterns from the first iteration.
+
+Any new module must use consistent naming, clear types, and a docstring or JSDoc where applicable.
+
+After changes, perform a mandatory self-review: what was simplified, what was extracted, what was removed.
