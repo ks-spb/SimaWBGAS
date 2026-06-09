@@ -976,7 +976,24 @@ const WB_CATALOG_INDEX_STATUS_PROPS = [
   'CATALOG_WB_INDEX_SCANNED_CARDS',
   'CATALOG_WB_INDEX_PAGES',
   'CATALOG_WB_INDEX_ZERO_MATCH_RUNS',
-  'CATALOG_WB_INDEX_LAST_CURSOR_SIGNATURE'
+  'CATALOG_WB_INDEX_LAST_CURSOR_SIGNATURE',
+  'CATALOG_WB_INDEX_SCAN_PASS_STARTED_AT'
+];
+
+const PURCHASE_PRICES_WORKER_FUNCTION = 'purchasePricesWorker';
+const PURCHASE_PRICES_LEGACY_WORKER_FUNCTION = 'purchasePricesWorker_';
+const PURCHASE_PRICES_CURSOR_PROP = 'PURCHASE_PRICES_CURSOR_JSON';
+const PURCHASE_PRICES_STATUS_PROPS = [
+  'PURCHASE_PRICES_STATUS',
+  'PURCHASE_PRICES_STARTED_AT',
+  'PURCHASE_PRICES_UPDATED_AT',
+  'PURCHASE_PRICES_DONE_AT',
+  'PURCHASE_PRICES_LAST_ERROR',
+  'PURCHASE_PRICES_TOTAL',
+  'PURCHASE_PRICES_PROCESSED',
+  'PURCHASE_PRICES_UPDATED',
+  'PURCHASE_PRICES_REMAINING',
+  'PURCHASE_PRICES_LAST_SID'
 ];
 
 const REPORT_COLUMNS = [
@@ -1296,6 +1313,7 @@ const SCRIPT_PROPERTY_KNOWN_OPTIONAL_KEYS = [
   'WB_CONTENT_REQUEST_SLEEP_MS',
   'WB_CARD_INDEX_MAX_RUN_MS',
   'WB_CARD_INDEX_PAGES_PER_RUN',
+  'SIMA_PURCHASE_PRICES_BATCH_SIZE',
   'WB_PRICE_UPLOAD_CHUNK_SIZE',
   'WB_PRICE_UPLOAD_SLEEP_MS',
   'WB_PRICE_UPLOAD_MAX_DISCOUNT',
@@ -1304,7 +1322,7 @@ const SCRIPT_PROPERTY_KNOWN_OPTIONAL_KEYS = [
 ];
 
 /** Префиксы ключей рантайма (интервалы, курсоры, алерты). */
-const SCRIPT_PROPERTY_RUNTIME_PREFIXES = ['LAST_', 'SCHED_LAST_', 'CATALOG_WB_', 'ALERT_'];
+const SCRIPT_PROPERTY_RUNTIME_PREFIXES = ['LAST_', 'SCHED_LAST_', 'CATALOG_WB_', 'PURCHASE_PRICES_', 'ALERT_'];
 
 /** Кандидаты на устаревшие ключи (ручная чистка после превью). */
 const SCRIPT_PROPERTY_LEGACY_CANDIDATE_KEYS = [
@@ -2658,7 +2676,7 @@ function masterScheduler() {
       catalogIndexStageResult = 'SKIPPED_MENU_WORKER_OWNS_WB_CATALOG_INDEX';
     } else if (isIntervalDue_('PURCHASE_PRICES', heavyPurchasePriceSyncMs, now)) {
       heavyStageResult = 'PURCHASE_PRICES_DONE';
-      jobPurchasePricesCore_();
+      startOrContinuePurchasePricesRun_();
       setLastRun_('PURCHASE_PRICES', now);
       return;
     } else if (isIntervalDue_('REPORT', heavyReportSyncMs, now)) {
@@ -2737,12 +2755,17 @@ function startWbCatalogIndexRun_() {
     const now = new Date().toISOString();
     const status = readWbCatalogIndexStatus_();
     if (status.status === 'DONE') return;
+    const props = PropertiesService.getScriptProperties();
+    props.deleteProperty('CATALOG_WB_SCAN_CURSOR_JSON');
+    props.setProperty('CATALOG_WB_INDEX_SCAN_PASS_STARTED_AT', now);
 
     writeWbCatalogIndexStatus_(Object.assign({}, getWbCatalogIndexCounts_(), {
       status: 'RUNNING',
-      startedAt: status.startedAt || now,
+      startedAt: now,
       updatedAt: now,
       doneAt: '',
+      pages: 0,
+      scannedCards: 0,
       zeroMatchRuns: 0,
       lastCursorSignature: '',
       lastError: ''
@@ -2867,14 +2890,14 @@ function buildWbCatalogIndexStatusMessage_(status) {
     return 'Сверка ВБ ещё не запускалась.';
   }
   if (status.status === 'DONE') {
-    return 'Весь каталог сверен.\nНайдено: ' + status.found + ' из ' + status.total + '.\nЗавершено: ' + (status.doneAt || 'не указано') + '.';
+    return 'Весь каталог сверен.\nНайдено: ' + status.found + ' из ' + status.total + '.\nЗавершено: ' + formatDateTimeMskForDisplay_(status.doneAt) + '.';
   }
   if (status.status === 'SCAN_FINISHED') {
     return 'Сверка завершена: WB-каталог просмотрен до конца.\nНайдено: ' + status.found + ' из ' + status.total +
       '.\nНе найдено в WB: ' + status.remaining +
-      '.\nПросканировано карточек WB: ' + status.scannedCards +
-      '.\nСтраниц WB: ' + status.pages +
-      '.\nЗавершено: ' + (status.doneAt || status.updatedAt || 'не указано') +
+      '.\nПросканировано карточек WB в этом проходе: ' + status.scannedCards +
+      '.\nСтраниц WB в этом проходе: ' + status.pages +
+      '.\nЗавершено: ' + formatDateTimeMskForDisplay_(status.doneAt || status.updatedAt) +
       '.\n\nЕсли эти товары появились в WB позже, снова нажмите "3. Сверить каталог с ВБ".';
   }
   if (status.status === 'ERROR') {
@@ -2882,10 +2905,10 @@ function buildWbCatalogIndexStatusMessage_(status) {
   }
   return 'Сверка уже выполняется.\nНайдено: ' + status.found + ' из ' + status.total +
     '.\nОсталось: ' + status.remaining +
-    '.\nПросканировано карточек WB: ' + status.scannedCards +
-    '.\nСтраниц WB: ' + status.pages +
+    '.\nПросканировано карточек WB в этом проходе: ' + status.scannedCards +
+    '.\nСтраниц WB в этом проходе: ' + status.pages +
     '.\nЗапусков подряд без новых совпадений: ' + status.zeroMatchRuns +
-    '.\nПоследнее обновление: ' + (status.updatedAt || 'не указано') + '.';
+    '.\nПоследнее обновление: ' + formatDateTimeMskForDisplay_(status.updatedAt) + '.';
 }
 
 function isWbCatalogIndexStatusStale_(status) {
@@ -2982,6 +3005,201 @@ function resolveWbCatalogIndexProgressStatus_(finished, found, total) {
   return Number(found || 0) >= Number(total || 0) && Number(total || 0) > 0 ? 'DONE' : 'SCAN_FINISHED';
 }
 
+/**
+ * Запускает новый фоновый проход или восстанавливает текущий проход цен/остатков Сима.
+ * @returns {Object}
+ */
+function startOrContinuePurchasePricesRun_() {
+  const status = readPurchasePricesStatus_();
+  if (status.status === 'RUNNING') {
+    if (isPurchasePricesStatusStale_(status) || !hasPurchasePricesWorkerTrigger_()) ensurePurchasePricesWorkerTrigger_();
+    return readPurchasePricesStatus_();
+  }
+
+  resetPurchasePricesProgress_();
+  const total = loadCatalogItems_().length;
+  const now = new Date().toISOString();
+  if (!total) {
+    writePurchasePricesStatus_({
+      status: 'ERROR',
+      startedAt: now,
+      updatedAt: now,
+      doneAt: '',
+      lastError: 'Каталог пуст',
+      total: 0,
+      processed: 0,
+      updated: 0,
+      remaining: 0
+    });
+    return readPurchasePricesStatus_();
+  }
+
+  PropertiesService.getScriptProperties().setProperty(PURCHASE_PRICES_CURSOR_PROP, JSON.stringify({ nextIndex: 0, updated: 0, lastSid: '' }));
+  writePurchasePricesStatus_({
+    status: 'RUNNING',
+    startedAt: now,
+    updatedAt: now,
+    doneAt: '',
+    lastError: '',
+    total: total,
+    processed: 0,
+    updated: 0,
+    remaining: total,
+    lastSid: ''
+  });
+  schedulePurchasePricesWorker_();
+  return readPurchasePricesStatus_();
+}
+
+function purchasePricesWorker() {
+  return purchasePricesWorker_();
+}
+
+function purchasePricesWorker_() {
+  return withLock_('purchase_prices_worker', function() {
+    const initialStatus = readPurchasePricesStatus_();
+    if (!initialStatus.status || initialStatus.status === 'DONE' || initialStatus.status === 'ERROR') {
+      removePurchasePricesWorkerTriggers_();
+      return initialStatus;
+    }
+
+    try {
+      const result = jobPurchasePricesCore_();
+      const status = readPurchasePricesStatus_();
+      if ((result && result.finished) || status.status === 'DONE' || status.status === 'ERROR') removePurchasePricesWorkerTriggers_();
+      else ensurePurchasePricesWorkerTrigger_();
+      return status;
+    } catch (e) {
+      writePurchasePricesStatus_({
+        status: 'ERROR',
+        updatedAt: new Date().toISOString(),
+        doneAt: '',
+        lastError: String(e && e.message ? e.message : e)
+      });
+      removePurchasePricesWorkerTriggers_();
+      throw e;
+    }
+  });
+}
+
+function schedulePurchasePricesWorker_() {
+  removePurchasePricesWorkerTriggers_();
+  ScriptApp.newTrigger(PURCHASE_PRICES_WORKER_FUNCTION)
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+  logInfo_('PURCHASE_PRICES_WORKER_TRIGGER_SCHEDULED', {
+    workerFunction: PURCHASE_PRICES_WORKER_FUNCTION,
+    intervalMinutes: 1,
+    mode: 'RECURRING_UNTIL_DONE'
+  });
+}
+
+function ensurePurchasePricesWorkerTrigger_() {
+  if (!hasPurchasePricesWorkerTrigger_()) schedulePurchasePricesWorker_();
+}
+
+function hasPurchasePricesWorkerTrigger_() {
+  return ScriptApp.getProjectTriggers().some(function(trigger) {
+    return trigger.getHandlerFunction() === PURCHASE_PRICES_WORKER_FUNCTION;
+  });
+}
+
+function removePurchasePricesWorkerTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    const handler = trigger.getHandlerFunction();
+    if (handler === PURCHASE_PRICES_WORKER_FUNCTION || handler === PURCHASE_PRICES_LEGACY_WORKER_FUNCTION) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+}
+
+function readPurchasePricesStatus_() {
+  const p = PropertiesService.getScriptProperties();
+  const doneAt = p.getProperty('PURCHASE_PRICES_DONE_AT') || '';
+  const status = p.getProperty('PURCHASE_PRICES_STATUS') || (doneAt ? 'DONE' : '');
+  return {
+    status: status,
+    startedAt: p.getProperty('PURCHASE_PRICES_STARTED_AT') || '',
+    updatedAt: p.getProperty('PURCHASE_PRICES_UPDATED_AT') || '',
+    doneAt: doneAt,
+    lastError: p.getProperty('PURCHASE_PRICES_LAST_ERROR') || '',
+    total: Number(p.getProperty('PURCHASE_PRICES_TOTAL') || '0'),
+    processed: Number(p.getProperty('PURCHASE_PRICES_PROCESSED') || '0'),
+    updated: Number(p.getProperty('PURCHASE_PRICES_UPDATED') || '0'),
+    remaining: Number(p.getProperty('PURCHASE_PRICES_REMAINING') || '0'),
+    lastSid: p.getProperty('PURCHASE_PRICES_LAST_SID') || '',
+    hasCursor: !!p.getProperty(PURCHASE_PRICES_CURSOR_PROP)
+  };
+}
+
+function writePurchasePricesStatus_(patch) {
+  const p = PropertiesService.getScriptProperties();
+  const data = {};
+  if (patch.status !== undefined) data.PURCHASE_PRICES_STATUS = String(patch.status || '');
+  if (patch.startedAt !== undefined) data.PURCHASE_PRICES_STARTED_AT = String(patch.startedAt || '');
+  if (patch.updatedAt !== undefined) data.PURCHASE_PRICES_UPDATED_AT = String(patch.updatedAt || '');
+  if (patch.doneAt !== undefined) data.PURCHASE_PRICES_DONE_AT = String(patch.doneAt || '');
+  if (patch.lastError !== undefined) data.PURCHASE_PRICES_LAST_ERROR = String(patch.lastError || '');
+  if (patch.total !== undefined) data.PURCHASE_PRICES_TOTAL = String(Number(patch.total || 0));
+  if (patch.processed !== undefined) data.PURCHASE_PRICES_PROCESSED = String(Number(patch.processed || 0));
+  if (patch.updated !== undefined) data.PURCHASE_PRICES_UPDATED = String(Number(patch.updated || 0));
+  if (patch.remaining !== undefined) data.PURCHASE_PRICES_REMAINING = String(Number(patch.remaining || 0));
+  if (patch.lastSid !== undefined) data.PURCHASE_PRICES_LAST_SID = String(patch.lastSid || '');
+  if (Object.keys(data).length) p.setProperties(data, false);
+}
+
+function resetPurchasePricesProgress_() {
+  const p = PropertiesService.getScriptProperties();
+  PURCHASE_PRICES_STATUS_PROPS.concat([PURCHASE_PRICES_CURSOR_PROP]).forEach(function(key) {
+    p.deleteProperty(key);
+  });
+  removePurchasePricesWorkerTriggers_();
+}
+
+function buildPurchasePricesStatusMessage_(status) {
+  if (!status.status && !status.hasCursor && !status.total) {
+    return 'Обновление цен и остатков Сима ещё не запускалось.';
+  }
+  if (status.status === 'DONE') {
+    return 'Цены и остатки Сима обновлены.\nОбработано: ' + status.processed + ' из ' + status.total +
+      '.\nОбновлено из API Сима: ' + status.updated +
+      '.\nЗавершено: ' + (status.doneAt || 'не указано') + '.';
+  }
+  if (status.status === 'ERROR') {
+    return 'Обновление цен и остатков Сима остановилось с ошибкой.\nОшибка: ' + (status.lastError || 'не указана') +
+      '.\nОбработано: ' + status.processed + ' из ' + status.total + '.';
+  }
+  return 'Обновление цен и остатков Сима выполняется в фоне.\nОбработано: ' + status.processed + ' из ' + status.total +
+    '.\nОсталось: ' + status.remaining +
+    '.\nОбновлено из API Сима: ' + status.updated +
+    '.\nПоследний item_sid: ' + (status.lastSid || 'нет') +
+    '.\nПоследнее обновление: ' + (status.updatedAt || 'не указано') + '.';
+}
+
+function isPurchasePricesStatusStale_(status) {
+  const updatedAt = Date.parse(status && status.updatedAt ? status.updatedAt : '');
+  if (!Number.isFinite(updatedAt)) return true;
+  return Date.now() - updatedAt > 10 * 60 * 1000;
+}
+
+function refreshPurchasePricesStatus_() {
+  const status = readPurchasePricesStatus_();
+  if (status.status !== 'RUNNING') return status;
+
+  const cursor = readPurchasePricesCursor_();
+  const total = loadCatalogItemsSafe_().length || status.total;
+  const processed = clampPurchasePricesNextIndex_(cursor.nextIndex, total);
+  writePurchasePricesStatus_({
+    total: total,
+    processed: processed,
+    updated: Number(cursor.updated || status.updated || 0),
+    remaining: Math.max(0, total - processed),
+    updatedAt: status.updatedAt || new Date().toISOString()
+  });
+  return readPurchasePricesStatus_();
+}
+
 function buildWbCatalogCursorForRequest_(cursor, limit) {
   const requestCursor = { limit: limit };
   if (cursor && cursor.updatedAt) requestCursor.updatedAt = cursor.updatedAt;
@@ -3034,8 +3252,12 @@ function setFastWbScanSafeDefaults() {
   });
 }
 
+/**
+ * Публичный запуск обновления закупочных цен и остатков Сима.
+ * @returns {Object}
+ */
 function jobPurchasePrices() {
-  withLock_('purchase_prices', jobPurchasePricesCore_);
+  return withLock_('purchase_prices_start', startOrContinuePurchasePricesRun_);
 }
 
 function jobReport() {
@@ -3398,8 +3620,15 @@ function jobWbIndexCatalogItemsCore_() {
   let cursorStalled = false;
   let stalledCursorSignature = '';
   const previousStatus = readWbCatalogIndexStatus_();
-  const cumulativeBasePages = Number(previousStatus.pages || 0);
-  const cumulativeBaseScannedCards = Number(previousStatus.scannedCards || 0);
+  let scanPassStartedAt = props.getProperty('CATALOG_WB_INDEX_SCAN_PASS_STARTED_AT') || '';
+  const hasScanPassMarker = !!scanPassStartedAt;
+  if (!scanPassStartedAt) {
+    scanPassStartedAt = new Date().toISOString();
+    props.setProperty('CATALOG_WB_INDEX_SCAN_PASS_STARTED_AT', scanPassStartedAt);
+    writeWbCatalogIndexStatus_({ startedAt: scanPassStartedAt, pages: 0, scannedCards: 0 });
+  }
+  const cumulativeBasePages = hasScanPassMarker ? Number(previousStatus.pages || 0) : 0;
+  const cumulativeBaseScannedCards = hasScanPassMarker ? Number(previousStatus.scannedCards || 0) : 0;
   let zeroMatchRuns = Number(previousStatus.zeroMatchRuns || 0);
   saveWbCatalogIndexScanProgress_(props, {
     cursor: cursor,
@@ -3567,30 +3796,222 @@ function jobPurchasePricesCore_() {
   const cfg = getConfig_();
   if (!cfg.simaApiKey) throw new Error('Missing SIMA_API_KEY');
 
-  const catalog = loadCatalogItems_();
-  const sids = catalog.map(function(x) { return x.itemSid; }).filter(Boolean);
-  const items = simaGetItemsBySids_(cfg, sids);
-  const bySid = {};
-  items.forEach(function(it) { bySid[String(it.sid)] = it; });
+  const result = runPurchasePricesBatch_(cfg);
+  if (result && result.finished) removePurchasePricesWorkerTriggers_();
+  else ensurePurchasePricesWorkerTrigger_();
+  return result;
+}
 
-  const updatedRows = catalog.map(function(row) {
+function runPurchasePricesBatch_(cfg) {
+  const catalog = loadCatalogItems_();
+  if (!catalog.length) return failEmptyPurchasePricesRun_();
+
+  const ordered = sortCatalogForPurchasePrices_(catalog);
+  const state = ensurePurchasePricesRunState_(ordered.length);
+  const plan = createPurchasePricesBatchPlan_(ordered, state);
+  if (!plan.sids.length) return finishPurchasePricesRun_(ordered.length, state.updated, state.lastSid);
+
+  const items = simaGetItemsBySids_(cfg, plan.sids);
+  assertPurchasePricesBatchRequestOk_(plan.sids, items);
+
+  const bySid = mapSimaItemsBySid_(items);
+  const updatedRows = mergePurchasePricesBatchRows_(catalog, bySid);
+  writeCatalogRows_(updatedRows, { preserveExistingPrice: false, preserveExistingBalance: false });
+
+  return savePurchasePricesBatchProgress_(plan, state, items.length, ordered.length);
+}
+
+function ensurePurchasePricesRunState_(total) {
+  const status = readPurchasePricesStatus_();
+  const cursor = readPurchasePricesCursor_();
+  if (status.status === 'RUNNING' && status.hasCursor) {
+    return {
+      nextIndex: clampPurchasePricesNextIndex_(cursor.nextIndex, total),
+      updated: Number(cursor.updated || status.updated || 0),
+      lastSid: String(cursor.lastSid || status.lastSid || '')
+    };
+  }
+
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().setProperty(PURCHASE_PRICES_CURSOR_PROP, JSON.stringify({ nextIndex: 0, updated: 0, lastSid: '' }));
+  writePurchasePricesStatus_({
+    status: 'RUNNING',
+    startedAt: now,
+    updatedAt: now,
+    doneAt: '',
+    lastError: '',
+    total: total,
+    processed: 0,
+    updated: 0,
+    remaining: total,
+    lastSid: ''
+  });
+  return { nextIndex: 0, updated: 0, lastSid: '' };
+}
+
+function createPurchasePricesBatchPlan_(ordered, state) {
+  const start = clampPurchasePricesNextIndex_(state.nextIndex, ordered.length);
+  const batchSize = getPurchasePricesBatchSize_();
+  const end = Math.min(ordered.length, start + batchSize);
+  const rows = ordered.slice(start, end);
+  const sids = rows.map(function(row) { return row.itemSid; }).filter(Boolean);
+  const last = rows.length ? rows[rows.length - 1] : null;
+  return {
+    startIndex: start,
+    endIndex: end,
+    batchSize: batchSize,
+    sids: sids,
+    lastSid: last ? String(last.itemSid || '') : String(state.lastSid || '')
+  };
+}
+
+function savePurchasePricesBatchProgress_(plan, state, updatedCount, total) {
+  const nextUpdated = Number(state.updated || 0) + Number(updatedCount || 0);
+  const finished = plan.endIndex >= total;
+  if (finished) return finishPurchasePricesRun_(total, nextUpdated, plan.lastSid);
+
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().setProperty(
+    PURCHASE_PRICES_CURSOR_PROP,
+    JSON.stringify({ nextIndex: plan.endIndex, updated: nextUpdated, lastSid: plan.lastSid })
+  );
+  writePurchasePricesStatus_({
+    status: 'RUNNING',
+    updatedAt: now,
+    total: total,
+    processed: plan.endIndex,
+    updated: nextUpdated,
+    remaining: Math.max(0, total - plan.endIndex),
+    lastSid: plan.lastSid,
+    lastError: ''
+  });
+  logPurchasePricesBatchDone_(plan, updatedCount, total, false);
+  return { finished: false, processed: plan.endIndex, total: total, updated: nextUpdated };
+}
+
+function finishPurchasePricesRun_(total, updated, lastSid) {
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().deleteProperty(PURCHASE_PRICES_CURSOR_PROP);
+  writePurchasePricesStatus_({
+    status: 'DONE',
+    updatedAt: now,
+    doneAt: now,
+    total: total,
+    processed: total,
+    updated: Number(updated || 0),
+    remaining: 0,
+    lastSid: lastSid || '',
+    lastError: ''
+  });
+  logInfo_('PURCHASE_PRICES_AND_SIMA_STOCKS_SYNCED_V273', {
+    requested: total,
+    updated: Number(updated || 0),
+    fields: ['price', 'balance'],
+    storage: 'Каталог'
+  });
+  return { finished: true, processed: total, total: total, updated: Number(updated || 0) };
+}
+
+function failEmptyPurchasePricesRun_() {
+  const now = new Date().toISOString();
+  PropertiesService.getScriptProperties().deleteProperty(PURCHASE_PRICES_CURSOR_PROP);
+  writePurchasePricesStatus_({
+    status: 'ERROR',
+    startedAt: now,
+    updatedAt: now,
+    doneAt: '',
+    lastError: 'Каталог пуст',
+    total: 0,
+    processed: 0,
+    updated: 0,
+    remaining: 0
+  });
+  logError_('PURCHASE_PRICES_EMPTY_CATALOG_V273', new Error('Каталог пуст'), {});
+  return { finished: true, processed: 0, total: 0, updated: 0 };
+}
+
+function logPurchasePricesBatchDone_(plan, updatedCount, total, finished) {
+  logInfo_('PURCHASE_PRICES_AND_SIMA_STOCKS_BATCH_DONE', {
+    requestedThisRun: plan.sids.length,
+    updatedThisRun: updatedCount,
+    processedAfterRun: plan.endIndex,
+    remainingAfterRun: Math.max(0, total - plan.endIndex),
+    totalCatalogItems: total,
+    batchSize: plan.batchSize,
+    lastSid: plan.lastSid,
+    finished: finished
+  });
+}
+
+function mapSimaItemsBySid_(items) {
+  const bySid = {};
+  (items || []).forEach(function(it) {
+    bySid[String(it.sid)] = it;
+  });
+  return bySid;
+}
+
+function mergePurchasePricesBatchRows_(catalog, bySid) {
+  const updatedAt = formatDateTimeMsk_(new Date());
+  return catalog.map(function(row) {
     const item = bySid[String(row.itemSid)];
     if (!item) return row;
     return Object.assign({}, row, {
       name: item.name || row.name,
       purchasePrice: item.price === null || item.price === undefined ? row.purchasePrice : item.price,
       simaBalance: item.balance === null || item.balance === undefined ? row.simaBalance : item.balance,
-      updatedAt: formatDateTimeMsk_(new Date())
+      updatedAt: updatedAt
     });
   });
+}
 
-  writeCatalogRows_(updatedRows, { preserveExistingPrice: false, preserveExistingBalance: false });
-  logInfo_('PURCHASE_PRICES_AND_SIMA_STOCKS_SYNCED_V273', {
-    requested: sids.length,
-    updated: items.length,
-    fields: ['price', 'balance'],
-    storage: 'Каталог'
-  });
+function sortCatalogForPurchasePrices_(catalog) {
+  return catalog.slice().sort(compareCatalogItemsForPurchasePriceOrder_);
+}
+
+function compareCatalogItemsForPurchasePriceOrder_(a, b) {
+  const ai = Number(a && a.importOrder || 0);
+  const bi = Number(b && b.importOrder || 0);
+  if (ai !== bi) return ai - bi;
+  return String(a && a.itemSid || '').localeCompare(String(b && b.itemSid || ''));
+}
+
+function readPurchasePricesCursor_() {
+  return parseJson_(PropertiesService.getScriptProperties().getProperty(PURCHASE_PRICES_CURSOR_PROP), {});
+}
+
+function clampPurchasePricesNextIndex_(value, total) {
+  const max = Math.max(0, Number(total || 0));
+  const n = Math.floor(Number(value || 0));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(n, max);
+}
+
+function getPurchasePricesBatchSize_() {
+  const raw = Number(PropertiesService.getScriptProperties().getProperty('SIMA_PURCHASE_PRICES_BATCH_SIZE') || '300');
+  const normalized = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 300;
+  return Math.max(1, Math.min(500, normalized));
+}
+
+function assertPurchasePricesBatchRequestOk_(sids, items) {
+  const meta = simaItemsBySidsLastRequestMeta_ || {};
+  const status = Number(meta.status || 0);
+  const failed = status > 0 && (status < 200 || status >= 300);
+  const failedCount = Number(meta.failedCount || 0);
+  if (failedCount > 0 || failed) {
+    throw new Error(
+      'Sima GET /item failed: HTTP ' + (status || 'unknown') +
+      ', failed chunks: ' + failedCount +
+      (meta.errorMessage ? ' — ' + meta.errorMessage : '')
+    );
+  }
+  if (sids && sids.length && !items.length) {
+    logInfo_('PURCHASE_PRICES_BATCH_NO_SIMA_ITEMS_RETURNED', {
+      requested: sids.length,
+      status: status || '',
+      warning: 'Sima API вернул успешный ответ без товаров для этой пачки.'
+    });
+  }
 }
 
 function jobReportCore_() {
@@ -4143,7 +4564,7 @@ function sumCardFbs_(card, fbsByChrtId) {
 // =========================
 
 /** Мета последнего запроса simaGetItemsBySids_ (один поток выполнения; для diagnoseSimaAuthReadOnly). */
-var simaItemsBySidsLastRequestMeta_ = { status: null, errorMessage: null };
+var simaItemsBySidsLastRequestMeta_ = { status: null, errorMessage: null, failedCount: 0 };
 
 /**
  * Заголовки Sima api/v3 (GET /item и др.): x-api-key, без Bearer.
@@ -4174,7 +4595,7 @@ function simaApiErrorMessageShort_(data) {
 }
 
 function simaGetItemsBySids_(cfg, sids) {
-  simaItemsBySidsLastRequestMeta_ = { status: null, errorMessage: null };
+  simaItemsBySidsLastRequestMeta_ = { status: null, errorMessage: null, failedCount: 0 };
   const out = [];
   const parts = chunk_(sids, 100);
   let headers;
@@ -4192,9 +4613,12 @@ function simaGetItemsBySids_(cfg, sids) {
       null,
       headers
     );
+    const previousFailedCount = Number(simaItemsBySidsLastRequestMeta_.failedCount || 0);
+    const previousErrorMessage = simaItemsBySidsLastRequestMeta_.errorMessage || null;
     simaItemsBySidsLastRequestMeta_ = {
       status: res.status,
-      errorMessage: res.ok ? null : simaApiErrorMessageShort_(res.data)
+      errorMessage: res.ok ? previousErrorMessage : simaApiErrorMessageShort_(res.data),
+      failedCount: previousFailedCount + (res.ok ? 0 : 1)
     };
     if (!res.ok) {
       logError_('SIMA_ITEMS_FAILED_V273', new Error('HTTP ' + res.status), { sids: part.slice(0, 10), data: res.data });
@@ -22331,6 +22755,7 @@ function buildWbReportRefreshStagePlan_() {
       writesSheets: ['Каталог'],
       externalApis: ['Sima GET /item'],
       longTask: true,
+      cursorProperty: 'PURCHASE_PRICES_CURSOR_JSON',
       limitsRu: 'Обрабатывать item_sid пачками; не считать нулевой остаток блокером до отмашки Сима-Ленд.'
     },
     {
@@ -23392,7 +23817,10 @@ function onOpen(e) {
         .addItem('3. Сверить каталог с ВБ', 'menuStartOrContinueWbCatalogIndex')
         .addItem('3.1. Показать статус сверки ВБ', 'menuShowWbCatalogIndexStatus')
         .addItem('3.2. Сбросить и начать заново', 'menuResetAndRestartWbCatalogIndex'))
-      .addItem('4. Обновить цены и остатки Сима', 'jobPurchasePrices')
+      .addSubMenu(ui.createMenu('4. Обновить цены и остатки Сима')
+        .addItem('4. Обновить цены и остатки Сима', 'menuStartOrContinuePurchasePrices')
+        .addItem('4.1. Показать статус обновления Сима', 'menuShowPurchasePricesStatus')
+        .addItem('4.2. Сбросить и начать заново', 'menuResetAndRestartPurchasePrices'))
       .addItem('5. Собрать Отчёт WB', 'jobReport'))
     .addSubMenu(ui.createMenu('Статус системы')
       .addItem('Проверить текущее состояние', 'menuDiagnoseCurrentAutomationState')
@@ -23604,6 +24032,34 @@ function menuResetAndRestartWbCatalogIndex() {
   SpreadsheetApp.getUi().alert(
     'Сверка каталога с ВБ сброшена и запущена заново. Работа продолжится в фоне.\n\n' +
     buildWbCatalogIndexStatusMessage_(readWbCatalogIndexStatus_())
+  );
+}
+
+function menuStartOrContinuePurchasePrices() {
+  const status = refreshPurchasePricesStatus_();
+  if (status.status === 'RUNNING') {
+    if (isPurchasePricesStatusStale_(status) || !hasPurchasePricesWorkerTrigger_()) ensurePurchasePricesWorkerTrigger_();
+    SpreadsheetApp.getUi().alert(buildPurchasePricesStatusMessage_(readPurchasePricesStatus_()));
+    return;
+  }
+
+  jobPurchasePrices();
+  SpreadsheetApp.getUi().alert(
+    'Обновление цен и остатков Сима запущено. Работа продолжится в фоне.\n\n' +
+    buildPurchasePricesStatusMessage_(readPurchasePricesStatus_())
+  );
+}
+
+function menuShowPurchasePricesStatus() {
+  SpreadsheetApp.getUi().alert(buildPurchasePricesStatusMessage_(refreshPurchasePricesStatus_()));
+}
+
+function menuResetAndRestartPurchasePrices() {
+  resetPurchasePricesProgress_();
+  jobPurchasePrices();
+  SpreadsheetApp.getUi().alert(
+    'Обновление цен и остатков Сима сброшено и запущено заново. Работа продолжится в фоне.\n\n' +
+    buildPurchasePricesStatusMessage_(readPurchasePricesStatus_())
   );
 }
 
@@ -24495,7 +24951,7 @@ function logInfo_(event, payload) {
   try {
     // Patch №32: LOGS/ERRORS timestamps must stay human-readable in Moscow time.
     // Не использовать new Date().toISOString() здесь: он снова ломает формат на UTC/ISO вида 2026-05-18T12:03:37.296Z.
-    getSheet_(APP.SHEETS.LOGS).appendRow([formatDateTimeMsk_(new Date()), event, JSON.stringify(payload || {})]);
+    getSheet_(APP.SHEETS.LOGS).appendRow([formatDateTimeMsk_(new Date()), event, stringifyLogPayloadMsk_(payload || {})]);
   }
   catch (e) { console.log(event, payload, e); }
 }
@@ -24508,7 +24964,7 @@ function logError_(event, err, payload) {
       event,
       err && err.message ? err.message : String(err),
       err && err.stack ? err.stack : '',
-      JSON.stringify(payload || {})
+      stringifyLogPayloadMsk_(payload || {})
     ]);
   } catch (e) { console.error(event, err, payload, e); }
 }
@@ -24650,6 +25106,28 @@ function unique_(arr) {
 function formatDateTimeMsk_(date) {
   const d = date instanceof Date ? date : new Date(date);
   return Utilities.formatDate(d, APP.TZ, 'dd.MM.yyyy, H:mm:ss');
+}
+
+function formatDateTimeMskForDisplay_(value) {
+  if (value === null || value === undefined || value === '') return 'не указано';
+  if (value instanceof Date) return formatDateTimeMsk_(value);
+  const text = String(value).trim();
+  if (!text) return 'не указано';
+  if (!isIsoDateTimeString_(text)) return text;
+  const date = new Date(text);
+  return isNaN(date.getTime()) ? text : formatDateTimeMsk_(date);
+}
+
+function stringifyLogPayloadMsk_(payload) {
+  return JSON.stringify(payload || {}, function(key, value) {
+    if (value instanceof Date) return formatDateTimeMsk_(value);
+    if (typeof value === 'string' && isIsoDateTimeString_(value)) return formatDateTimeMskForDisplay_(value);
+    return value;
+  });
+}
+
+function isIsoDateTimeString_(value) {
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(String(value || '').trim());
 }
 
 // =========================
