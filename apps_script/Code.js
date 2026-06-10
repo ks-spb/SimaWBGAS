@@ -2506,6 +2506,39 @@ function removeTriggers() {
   logInfo_('TRIGGERS_REMOVED_V273', {});
 }
 
+/**
+ * Устанавливает отдельный ежедневный триггер очистки LOGS/ERRORS.
+ * Удаляет только старые триггеры функции ochistkaLOGS, остальные триггеры не трогает.
+ * @returns {Object}
+ */
+function installLogsCleanupTrigger() {
+  const removed = removeTriggersByHandler_('ochistkaLOGS');
+  ScriptApp.newTrigger('ochistkaLOGS')
+    .timeBased()
+    .everyDays(1)
+    .atHour(3)
+    .create();
+  const result = {
+    installed: true,
+    handler: 'ochistkaLOGS',
+    scheduleRu: 'ежедневно около 03:00',
+    removedOldTriggers: removed,
+    untouchedOtherTriggers: true
+  };
+  logInfo_('LOGS_CLEANUP_TRIGGER_INSTALLED', result);
+  return result;
+}
+
+function removeTriggersByHandler_(handlerName) {
+  let removed = 0;
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    if (trigger.getHandlerFunction() !== handlerName) return;
+    ScriptApp.deleteTrigger(trigger);
+    removed++;
+  });
+  return removed;
+}
+
 function masterScheduler() {
   withLock_('master', function() {
     const cfg = getConfig_();
@@ -3234,6 +3267,14 @@ function startOrContinueWbReportSyncRun_() {
     return readWbReportSyncStatus_();
   }
 
+  return startFreshWbReportSyncRun_();
+}
+
+/**
+ * Starts a fresh background rebuild of «Отчёт WB».
+ * @returns {Object}
+ */
+function startFreshWbReportSyncRun_() {
   resetWbReportSyncProgress_();
   const now = new Date().toISOString();
   PropertiesService.getScriptProperties().setProperty(WB_REPORT_SYNC_CURSOR_PROP, JSON.stringify({ stage: 'BUILD_ROWS' }));
@@ -3451,6 +3492,14 @@ function jobPurchasePrices() {
 
 function jobReport() {
   return withLock_('report_start', startOrContinueWbReportSyncRun_);
+}
+
+/**
+ * Resets and restarts «Отчёт WB» only after the report lock is acquired.
+ * @returns {Object|undefined}
+ */
+function jobResetAndRestartWbReportSync_() {
+  return withLock_('report_start', startFreshWbReportSyncRun_);
 }
 
 function jobReportHardFixV253() {
@@ -22748,6 +22797,51 @@ function ensureAllSheets_() {
   ensureSheetHeaders_(APP.SHEETS.ERRORS, ['created_at', 'event', 'message', 'stack', 'payload']);
 }
 
+/**
+ * Ручная/trigger-функция очистки журналов: оставляет последние 5000 строк LOGS
+ * и последние 2000 строк ERRORS, сохраняя заголовки.
+ * @returns {Object}
+ */
+function ochistkaLOGS() {
+  return withLock_('ochistka_logs', function() {
+    const errorsResult = trimSheetToLastDataRows_(
+      APP.SHEETS.ERRORS,
+      ['created_at', 'event', 'message', 'stack', 'payload'],
+      2000
+    );
+    const logsResult = trimSheetToLastDataRows_(
+      APP.SHEETS.LOGS,
+      ['created_at', 'event', 'payload'],
+      4999
+    );
+
+    const result = {
+      logs: Object.assign({}, logsResult, { finalLimitAfterSelfLog: 5000 }),
+      errors: errorsResult,
+      note: 'LOGS очищен до 4999 старых строк + эта запись очистки; ERRORS очищен до 2000 строк.'
+    };
+    logInfo_('LOGS_AUTO_CLEANED', result);
+    result.logs.finalDataRows = Math.max(0, getSheet_(APP.SHEETS.LOGS).getLastRow() - 1);
+    return result;
+  });
+}
+
+function trimSheetToLastDataRows_(sheetName, headers, maxDataRows) {
+  ensureSheetHeaders_(sheetName, headers);
+  const sheet = getSheet_(sheetName);
+  const dataRows = Math.max(0, sheet.getLastRow() - 1);
+  const keepRows = Math.max(0, Number(maxDataRows || 0));
+  const deleteRowsCount = Math.max(0, dataRows - keepRows);
+  if (deleteRowsCount > 0) sheet.deleteRows(2, deleteRowsCount);
+  return {
+    sheetName: sheetName,
+    maxDataRows: keepRows,
+    dataRowsBefore: dataRows,
+    deletedRows: deleteRowsCount,
+    dataRowsAfter: Math.max(0, sheet.getLastRow() - 1)
+  };
+}
+
 function ensureSheetHeaders_(sheetName, headers) {
   const sheet = getSheet_(sheetName);
   if (sheet.getLastRow() === 0) {
@@ -24351,6 +24445,7 @@ function onOpen(e) {
       .addItem('Проверить план этапов', 'menuTestFirstRealCycleStagePlan')
       .addItem('Проверить no-auto-production', 'menuTestFirstRealCycleNoAutoProduction'))
     .addSubMenu(ui.createMenu('Триггеры')
+      .addItem('Установить триггер: Очистка логов', 'menuInstallLogsCleanupTrigger')
       .addItem('Preview рекомендованных триггеров', 'menuPreviewRecommendedTriggers')
       .addItem('Диагностика установленных триггеров', 'menuDiagnoseInstalledTriggers')
       .addItem('Preview плана установки триггеров', 'menuPreviewTriggerInstallPlan')
@@ -24556,15 +24651,14 @@ function menuStartOrContinueWbReportSync() {
   const status = readWbReportSyncStatus_();
   if (status.status === 'RUNNING') {
     if (isWbReportSyncStatusStale_(status) || !hasWbReportSyncWorkerTrigger_()) ensureWbReportSyncWorkerTrigger_();
-    SpreadsheetApp.getUi().alert(buildWbReportSyncStatusMessage_(readWbReportSyncStatus_()));
+    SpreadsheetApp.getUi().alert(buildWbReportMenuRunningMessage_());
     return;
   }
 
-  jobReport();
-  SpreadsheetApp.getUi().alert(
-    'Сборка «Отчёт WB» запущена. Работа продолжится в фоне.\n\n' +
-    buildWbReportSyncStatusMessage_(readWbReportSyncStatus_())
-  );
+  SpreadsheetApp.getUi().alert(buildWbReportMenuLaunchMessage_(
+    'Сборка «Отчёт WB» запущена.',
+    jobReport()
+  ));
 }
 
 function menuShowWbReportSyncStatus() {
@@ -24572,12 +24666,48 @@ function menuShowWbReportSyncStatus() {
 }
 
 function menuResetAndRestartWbReportSync() {
-  resetWbReportSyncProgress_();
-  jobReport();
-  SpreadsheetApp.getUi().alert(
-    'Сборка «Отчёт WB» сброшена и запущена заново. Работа продолжится в фоне.\n\n' +
-    buildWbReportSyncStatusMessage_(readWbReportSyncStatus_())
+  SpreadsheetApp.getUi().alert(buildWbReportMenuLaunchMessage_(
+    'Сборка «Отчёт WB» сброшена и запущена заново.',
+    jobResetAndRestartWbReportSync_()
+  ));
+}
+
+function buildWbReportMenuRunningMessage_() {
+  const status = readWbReportSyncStatus_();
+  if (status.status === 'RUNNING' && !hasWbReportSyncWorkerTrigger_()) {
+    return buildWbReportMenuMissingTriggerMessage_('Сборка «Отчёт WB» числится запущенной, но worker-триггер не найден.', status);
+  }
+  return buildWbReportSyncStatusMessage_(status);
+}
+
+function buildWbReportMenuLaunchMessage_(successTitle, launchResult) {
+  const status = readWbReportSyncStatus_();
+  const hasTrigger = hasWbReportSyncWorkerTrigger_();
+
+  if (!launchResult) return buildWbReportMenuLockBusyMessage_(status);
+  if (status.status === 'RUNNING' && hasTrigger) {
+    return successTitle + ' Работа продолжится в фоне.\n\n' + buildWbReportSyncStatusMessage_(status);
+  }
+  if (status.status === 'RUNNING') return buildWbReportMenuMissingTriggerMessage_(
+    'Запуск «Отчёт WB» не подтверждён: статус RUNNING записан, но worker-триггер не найден.',
+    status
   );
+  if (status.status === 'DONE') return 'Сборка «Отчёт WB» уже завершилась.\n\n' + buildWbReportSyncStatusMessage_(status);
+  if (status.status === 'ERROR') return 'Сборка «Отчёт WB» остановилась с ошибкой.\n\n' + buildWbReportSyncStatusMessage_(status);
+  return 'Запуск «Отчёт WB» не подтверждён: нет статуса RUNNING и worker-триггер не найден.\n\n' +
+    buildWbReportSyncStatusMessage_(status);
+}
+
+function buildWbReportMenuLockBusyMessage_(status) {
+  return 'Сборка «Отчёт WB» не запущена: системный lock занят другим процессом.\n\n' +
+    'Повторите запуск через 1-2 минуты. В LOGS должна быть строка SKIP_LOCKED_V273 с name=report_start.\n\n' +
+    buildWbReportSyncStatusMessage_(status);
+}
+
+function buildWbReportMenuMissingTriggerMessage_(title, status) {
+  return title + '\n\n' +
+    'Нажмите пункт меню ещё раз. Если сообщение повторяется, проверьте ERRORS и список триггеров Apps Script.\n\n' +
+    buildWbReportSyncStatusMessage_(status);
 }
 
 function menuDiagnoseCurrentAutomationState() { return runMenuAction_('Проверить текущее состояние', 'diagnoseCurrentAutomationStateDryRun'); }
@@ -24614,6 +24744,7 @@ function menuDiagnoseInstalledTriggers() { return runMenuAction_('Диагнос
 function menuPreviewTriggerInstallPlan() { return runMenuAction_('Preview плана установки триггеров', 'previewTriggerInstallPlanDryRun'); }
 function menuTestTriggerPlanSafety() { return runMenuAction_('Проверить safety плана триггеров', 'testTriggerPlanSafetyFixture'); }
 function menuTestTriggerLockBudget() { return runMenuAction_('Проверить lock/budget worker-ов', 'testTriggerLockBudgetFixture'); }
+function menuInstallLogsCleanupTrigger() { return runMenuAction_('Установить триггер: Очистка логов', 'installLogsCleanupTrigger'); }
 
 // Dangerous menu wrappers — каждый пункт требует UI confirmation и существующий gate в самой функции.
 function menuDangerCreateSimaJpRequestOneShot() { return runMenuAction_('Создать заявку Сима one-shot', 'createSimaJpRequestOneShotManual', { dangerous: true, expectedManualGate: 'SIMA_JP_REQUEST_CREATE_ONESHOT_ENABLED=true' }); }
