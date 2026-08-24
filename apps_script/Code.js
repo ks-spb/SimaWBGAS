@@ -2501,6 +2501,25 @@ function installTriggers() {
   });
 }
 
+/**
+ * Устанавливает только триггер masterScheduler, не удаляя остальные триггеры проекта.
+ * Удаляет только старые дубли masterScheduler, чтобы не было нескольких запусков каждые 5 минут.
+ * @returns {Object}
+ */
+function installMasterSchedulerTriggerOnly() {
+  const removed = removeTriggersByHandler_('masterScheduler');
+  ScriptApp.newTrigger('masterScheduler').timeBased().everyMinutes(5).create();
+  const result = {
+    installed: true,
+    handler: 'masterScheduler',
+    scheduleRu: 'каждые 5 минут',
+    removedOldTriggers: removed,
+    untouchedOtherTriggers: true
+  };
+  logInfo_('MASTER_SCHEDULER_TRIGGER_INSTALLED_ONLY', result);
+  return result;
+}
+
 function removeTriggers() {
   ScriptApp.getProjectTriggers().forEach(function(t) { ScriptApp.deleteTrigger(t); });
   logInfo_('TRIGGERS_REMOVED_V273', {});
@@ -24445,6 +24464,7 @@ function onOpen(e) {
       .addItem('Проверить план этапов', 'menuTestFirstRealCycleStagePlan')
       .addItem('Проверить no-auto-production', 'menuTestFirstRealCycleNoAutoProduction'))
     .addSubMenu(ui.createMenu('Триггеры')
+      .addItem('Установить триггер MasterScheduler', 'menuInstallMasterSchedulerTrigger')
       .addItem('Установить триггер: Очистка логов', 'menuInstallLogsCleanupTrigger')
       .addItem('Preview рекомендованных триггеров', 'menuPreviewRecommendedTriggers')
       .addItem('Диагностика установленных триггеров', 'menuDiagnoseInstalledTriggers')
@@ -24744,6 +24764,7 @@ function menuDiagnoseInstalledTriggers() { return runMenuAction_('Диагнос
 function menuPreviewTriggerInstallPlan() { return runMenuAction_('Preview плана установки триггеров', 'previewTriggerInstallPlanDryRun'); }
 function menuTestTriggerPlanSafety() { return runMenuAction_('Проверить safety плана триггеров', 'testTriggerPlanSafetyFixture'); }
 function menuTestTriggerLockBudget() { return runMenuAction_('Проверить lock/budget worker-ов', 'testTriggerLockBudgetFixture'); }
+function menuInstallMasterSchedulerTrigger() { return runMenuAction_('Установить триггер MasterScheduler', 'installMasterSchedulerTriggerOnly'); }
 function menuInstallLogsCleanupTrigger() { return runMenuAction_('Установить триггер: Очистка логов', 'installLogsCleanupTrigger'); }
 
 // Dangerous menu wrappers — каждый пункт требует UI confirmation и существующий gate в самой функции.
